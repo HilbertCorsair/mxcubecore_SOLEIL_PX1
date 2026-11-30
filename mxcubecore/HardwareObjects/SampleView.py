@@ -26,6 +26,7 @@ from ast import literal_eval
 from functools import reduce
 from io import BytesIO
 
+import gevent
 import numpy as np
 from gevent import GreenletExit
 from PIL import Image
@@ -82,6 +83,9 @@ class SampleView(AbstractSampleView):
         self.hide_grid_threshold = None
         self._last_oav_image = None
         self._camera = None
+        self.shape_update_interval = 0.1
+        self._shape_update_pending = None
+        self._last_shape_positions = None
 
     def init(self):
         super().init()
@@ -107,6 +111,11 @@ class SampleView(AbstractSampleView):
         diffr = HWR.beamline.diffractometer
 
         self.chi_angle = self.get_property("chi_angle") or 0
+        # Motor signals can come in bursts (e.g. a mesh being rastered): the
+        # shapes are recomputed and sent at most this often
+        self.shape_update_interval = self.get_property("shape_update_interval", 0.1)
+        # Roles can share one motor object: connect it once
+        connected = set()
         for role in centring_motor_roles:
             if role in diffr.motors_hwobj_dict:
                 motor_obj = diffr.motors_hwobj_dict[role]
@@ -117,9 +126,9 @@ class SampleView(AbstractSampleView):
                 self.centring_motors[role] = sample_centring.CentringMotor(
                     motor_obj, reference_position=ref_position, direction=direction
                 )
-                self.centring_motors[role].motor.connect(
-                    "stateChanged", self._update_shape_positions
-                )
+                if id(motor_obj) not in connected:
+                    connected.add(id(motor_obj))
+                    motor_obj.connect("stateChanged", self._update_shape_positions)
 
         diffr.zoom.connect("valueChanged", self._update_shape_positions)
 
@@ -137,14 +146,38 @@ class SampleView(AbstractSampleView):
         if isinstance(harvester_reference, str):
             self.harvester_reference = literal_eval(harvester_reference)
 
-    def _update_shape_positions(self, *args, **kwargs):
+    def _update_shape_positions(self, *args, now=False, **kwargs):  # noqa: ARG002
+        """Recompute the shapes' screen positions, at most every
+        shape_update_interval: the first signal arms a timer, the ones inside
+        the window are dropped, the timer uses the newest motor positions.
+        shapesChanged is only emitted when a shape moved or changed state.
+        """
+        if not now:
+            if self._shape_update_pending is None:
+                self._shape_update_pending = gevent.spawn_later(
+                    self.shape_update_interval, self._update_shape_positions, now=True
+                )
+            return
+
+        self._shape_update_pending = None
         _shapes = self._shapes.copy()
+        positions = []
 
         for _key, shape in _shapes.items():
             shape.update_position(self.motor_positions_to_screen)
+            positions.append(
+                (
+                    shape.id,
+                    tuple(shape.screen_coord or ()),
+                    getattr(shape, "fade", None),
+                    shape.state,
+                )
+            )
 
         self._shapes = _shapes
-        self.emit("shapesChanged")
+        if positions != self._last_shape_positions:
+            self._last_shape_positions = positions
+            self.emit("shapesChanged")
 
     def get_positions(self) -> dict[str, float]:
         """Get motor positions for the centring motors.

@@ -22,6 +22,7 @@ from __future__ import (
     unicode_literals,
 )
 
+import gevent
 import pytest
 
 __copyright__ = """ Copyright © 2010 - 2020 by MXCuBE Collaboration """
@@ -134,3 +135,28 @@ def test_sample_view_select_shape(sample_view):
 
     sample_view.de_select_all()
     assert len(sample_view.get_selected_shapes()) == 0
+
+
+def test_sample_view_shape_updates_throttled(sample_view):
+    emitted = []
+
+    def on_shapes_changed(*args):
+        emitted.append(args)
+
+    sample_view.clear_all()
+    sample_view.connect("shapesChanged", on_shapes_changed)
+    try:
+        # A burst of motor signals gives one update, after the interval
+        sample_view._last_shape_positions = None
+        for _ in range(20):
+            sample_view._update_shape_positions()
+        assert emitted == []
+        gevent.sleep(sample_view.shape_update_interval * 3)
+        assert len(emitted) == 1
+
+        # Nothing moved: no new update
+        sample_view._update_shape_positions()
+        gevent.sleep(sample_view.shape_update_interval * 3)
+        assert len(emitted) == 1
+    finally:
+        sample_view.disconnect("shapesChanged", on_shapes_changed)
