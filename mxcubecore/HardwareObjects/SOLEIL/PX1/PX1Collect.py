@@ -64,6 +64,7 @@ from mxcubecore.TaskUtils import *
 from mxcubecore.HardwareObjects.abstract.AbstractCollect import AbstractCollect
 from CreateDirClient import CreateDirectoryClient
 from mxcubecore import HardwareRepository as HWR
+from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
 
 
 __author__ = "Vicente Rey Bakaikoa"
@@ -265,12 +266,15 @@ class PX1Collect(AbstractCollect):
         """What the fixed 10 s after prepare_devices_for_collection waited for.
 
         The collect phase change, the goniometer and the detector distance,
-        each waited on until it has actually finished.
+        each waited on until it has actually finished. The distance is polled
+        on its Tango state: PX1DetectorDistance never sets the ready event
+        that wait_ready() waits on, so that always ran out its full timeout.
         """
         self.px1env_hwobj.wait_ready(timeout)
         self.diffractometer_hwobj.wait_device_ready(timeout)
         try:
-            self.resolution_hwobj._hwr_detector.distance.wait_ready(timeout)
+            distance = self.resolution_hwobj._hwr_detector.distance
+            wait_until(lambda: not distance.is_moving(), timeout, what="detector distance")
         except Exception:
             logging.getLogger("HWR").exception(
                 "PX1Collect: could not wait for the detector distance"
@@ -287,10 +291,15 @@ class PX1Collect(AbstractCollect):
         if self.check_aborted():
             return
 
+        t0 = time.time()
         ready = self.prepare_devices_for_collection()
 
         if ready:
             self._wait_devices_settled()
+        logging.getLogger("HWR").info(
+            "[UC-time] hook: prepare devices + settle %.1f s", time.time() - t0
+        )
+        t0 = time.time()
 
         if not ready:
             self.collection_failed("Cannot prepare collection")
@@ -343,6 +352,11 @@ class PX1Collect(AbstractCollect):
             return
 
         self.prepare_directories()
+        logging.getLogger("HWR").info(
+            "[UC-time] hook: prepare collection (collect server, energy calibration) %.1f s",
+            time.time() - t0,
+        )
+        t0 = time.time()
         if self.check_aborted(): return
 
         self.latest_imgnum = 0
@@ -364,6 +378,11 @@ class PX1Collect(AbstractCollect):
                     raise BaseException("Timeout waiting for collection end")
 
                 log.debug("Collect is now finished")
+                log.info(
+                    "[UC-time] hook: acquisition %.1f s (exposure %.1f s)",
+                    time.time() - t0, self.total_exposure_time,
+                )
+                t0 = time.time()
 
                 thumblist = self.thumbnails_standard()
 
@@ -387,10 +406,15 @@ class PX1Collect(AbstractCollect):
                 log.info("Waiting for last image in disk...")
                 log.debug("   directory: %s" % directory)
             self.data_collection_end()
+            log.info("[UC-time] hook: data collection end (omega back) %.1f s", time.time() - t0)
+            t0 = time.time()
 
             HWR.beamline.lims.prepare_collect_for_lims(self.current_dc_parameters)
             self.generate_thumbnails(thumblist)
+            log.info("[UC-time] hook: thumbnails + LIMS images %.1f s", time.time() - t0)
+            t0 = time.time()
             self.collection_finished()
+            log.info("[UC-time] hook: collection finished (LIMS, autoprocessing) %.1f s", time.time() - t0)
 
         except:
             log.warning("Error during data collection. ABORTED. Check app log")
@@ -958,22 +982,37 @@ class PX1Collect(AbstractCollect):
     ## generate snapshots and data thumbnails ##
     @task
     def _take_crystal_snapshot(self, filename):
+        """A lit crystal snapshot, the way the 3-click centring lights the sample.
+
+        After the line scans the supervisor is in COLLECT, light arm out.
+        prepare_centring (CENTRING phase, then the zoom's light level, waited
+        for) is what the 3-click centring does, and that lights the sample;
+        the phase change may move the goniometer, so the centred position is
+        restored after it. prepare_devices_for_collection goes back to
+        COLLECT. Saved like the X-ray centring report snapshots.
         """
-        Descript. :
-        """
-        if not self.is_sampleview_phase():
-            #self.go_to_sampleview()
-            #time.sleep(2) # allow time to refresh display after
-            logging.getLogger("HWR").debug("PX1Collect:  - not taking snapshot: LIGHTARM not DOWN.")
-            logging.getLogger("HWR").debug("PX1Collect:  - PX1Env state is:  %s" % self.px1env_hwobj.get_state())
-            self.current_dc_parameters["take_snapshots"] = 0
-            return
-        self.lightarm_hwobj._adjust_light_level()
-        gevent.sleep(0.3) # allow time to refresh display after
-        self.graphics_manager_hwobj.save_snapshot(filename)
-        filename_noshape = filename.replace("snapshot.jpeg", "snapshot_noshape.jpeg")
-        self.graphics_manager_hwobj.save_snapshot(filename_noshape)     #, include_items=False)
-        logging.getLogger("HWR").debug("PX1Collect:  - snapshot saved to %s" % filename)
+        log = logging.getLogger("HWR")
+        if not self.px1env_hwobj.ready_for_centring():
+            self.diffractometer_hwobj.prepare_centring()
+            if not self.px1env_hwobj.ready_for_centring():
+                logging.getLogger("user_level_log").warning(
+                    "Collection: snapshot %s not taken, the supervisor did not reach "
+                    "the centring phase (%s)", filename, self.px1env_hwobj.get_state()
+                )
+                return
+            self.move_to_centered_position()
+        else:
+            self.lightarm_hwobj._adjust_light_level()
+        # a frame taken after the light change and the last omega move
+        self.diffractometer_hwobj.wait_fresh_frame()
+        self.diffractometer_hwobj.takePictureAnalysis(path=filename)
+        if os.path.exists(filename):
+            log.info(
+                "[UC] snapshot %s: phase %s, %d bytes",
+                filename, self.px1env_hwobj.get_current_phase(), os.path.getsize(filename),
+            )
+        else:
+            log.warning("[UC] snapshot %s: no file written", filename)
 
     def generate_thumbnails_old(self, filename, jpeg_filename, thumbnail_filename):
         #

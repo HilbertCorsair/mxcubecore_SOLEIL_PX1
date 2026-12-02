@@ -141,10 +141,11 @@ class PX1ISPyBLims(ProposalTypeISPyBLims):
         return HWR.beamline.session.path_to_ispyb(path)
 
     def prepare_collect_for_lims(self, mx_collect_dict):
-        """Swap the snapshot paths for their ISPyB paths, then update ISPyB.
+        """Swap the snapshot paths for their ISPyB paths.
 
         mx_collect_dict is modified in place; the local paths are kept as
-        xtalSnapshotOrigPath<n>.
+        xtalSnapshotOrigPath<n>. ISPyB is updated once, by
+        AbstractCollect.collection_finished/collection_failed.
         """
         for i in range(1, 5):
             prop = f"xtalSnapshotFullPath{i}"
@@ -156,8 +157,6 @@ class PX1ISPyBLims(ProposalTypeISPyBLims):
                 mx_collect_dict[f"xtalSnapshotOrigPath{i}"] = path
             except Exception:
                 logging.getLogger("HWR").exception("prepare_collect_for_lims %s", prop)
-
-        self.update_data_collection(mx_collect_dict)
 
     def prepare_image_for_lims(self, image_dict):
         for prop in ["jpegThumbnailFileFullPath", "jpegFileFullPath"]:

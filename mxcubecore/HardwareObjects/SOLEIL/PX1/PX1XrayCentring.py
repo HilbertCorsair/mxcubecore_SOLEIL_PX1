@@ -14,6 +14,7 @@ from enum import (
     Enum,
     unique,)
 from shutil import copyfile
+import cv2
 import numpy as np
 from scipy import optimize
 from scipy.ndimage.filters import gaussian_filter
@@ -83,6 +84,8 @@ class PX1XrayCentring(AbstractXrayCentring):
     minspots = 10 # minimum number of spots for image to be considered
 
     mpl_colormap = 'hot' # matplotlib colormap used for heatmap
+    on_crystal_rgb = [0, 200, 0]    # grid cell murko sees on the crystal
+    off_crystal_rgb = [220, 0, 0]   # grid cell off the crystal
 
     processing_classes = {
         'simulated': SimulatedProcessing,
@@ -126,7 +129,8 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.waiting_grid = False
         self.proc_display = None
         self.only_helical = False
-        self.shape = None
+        self.mesh_grid = None
+        self.lines = []
         self.found_spots = False
         self.sample_prefix = None
 
@@ -181,6 +185,8 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.smargon_hwo = self.get_object_by_role('smargon')
         self.beaminfo_hwo = self.get_object_by_role('beaminfo')
         self.gevent_event = gevent.event.Event()
+        # AbstractXrayCentring.pre_execute runs only when READY
+        self.update_state(self.STATES.READY)
 
     def define_state(self):
         motstate = self.get_channel_object("state").get_value() #self.collect_state_chan.get_value()
@@ -297,65 +303,86 @@ class PX1XrayCentring(AbstractXrayCentring):
         )
         return valid
 
-    def begin_centring_session(self, prefix):
-        """Build the grid shape and prepare the report + snapshots, for ONE sample.
+    def begin_centring_session(self, prefix, grid=None):
+        """Prepare the grid scan of ONE sample, before run_grid_scan().
 
-        Run by the grid scan task of an unattended collect, before
-        run_grid_scan(). prefix names the result directories. The grid shape
-        must be added before prepare(), which reads it from SampleView.
+        Without grid (unattended collect): build the grid shape from murko,
+        then the report + snapshots. With grid (drawn by the user, X-ray
+        centring task): scan that grid, without report or snapshots.
+        prefix names the result directories. The grid shape must be added
+        before prepare(), which reads it from SampleView.
         """
         self.sample_prefix = prefix
         self.found_spots = False
+        self.lines = []  # the 1D grids of the line scans, one added by each
+        # The shapes must go to the sample view the web client listens to
+        # (not loaded yet when init runs)
+        self.graphics_manager_hwo = HWR.beamline.sample_view or self.graphics_manager_hwo
+        t0 = time.time()
+        report = grid is None  # a grid drawn by the user: no report
 
-        # Clear the shape store here rather than relying on mount_sample's
-        # sample_view.clear_all() and finalize_session's clear having run in the
-        # right order: the grid must never inherit a shape from a previous
-        # sample, whatever the mount/unmount interleaving was.
-        try:
-            self.graphics_manager_hwo.clear_all()
-            self.graphics_manager_hwo._shapes = {}
-        except Exception:
-            log.exception("[UC] could not clear shapes before building the grid")
+        if report:
+            # Clear the shape store here rather than relying on mount_sample's
+            # sample_view.clear_all() and finalize_session's clear having run in the
+            # right order: the grid must never inherit a shape from a previous
+            # sample, whatever the mount/unmount interleaving was.
+            try:
+                self.graphics_manager_hwo.clear_all()
+            except Exception:
+                log.exception("[UC] could not clear shapes before building the grid")
 
-        # ---- build the grid shape from murko analysis (zoom2 centred) ----
-        # The grid is drawn on this image: it must show the sample after the
-        # centring's last rotation and XYZ move, not a frame from before.
-        self.smargon_hwo.wait_ready()
-        self.minidiff.wait_fresh_frame()
-        log.info("[UC] grid drawn at omega %.2f", self.omega_mot.get_position())
-        x1, y1, x2, y2 = self.generateGridFromAnalysis(
-            self.minidiff, RATIO=1, forceSquaredGrid=False, useInsideLoop=False
-        )
-        zoom_position = self.minidiff.zoom.get_value()
-        beam_size_x = HWR.beamline.beam.get_beam_size()[0] * self.minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmY']
-        number_colums = math.ceil((x2 - x1) / beam_size_x)
-        x2n = x1 + number_colums * beam_size_x
-        beam_size_y = HWR.beamline.beam.get_beam_size()[1] * self.minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmZ']
-        number_lines = math.ceil((y2 - y1) / beam_size_y)
-        y2n = y1 + number_lines * beam_size_y
+            # ---- build the grid shape from murko analysis (zoom2 centred) ----
+            # The grid is drawn on this image: it must show the sample after the
+            # centring's last rotation and XYZ move, not a frame from before.
+            self.smargon_hwo.wait_ready()
+            self.minidiff.wait_fresh_frame()
+            log.info("[UC] grid drawn at omega %.2f", self.omega_mot.get_position())
+            x1, y1, x2, y2 = self.generateGridFromAnalysis(
+                self.minidiff, RATIO=1, forceSquaredGrid=False, useInsideLoop=False
+            )
+            zoom_position = self.minidiff.zoom.get_value()
+            beam_size_x = HWR.beamline.beam.get_beam_size()[0] * self.minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmY']
+            number_colums = math.ceil((x2 - x1) / beam_size_x)
+            x2n = x1 + number_colums * beam_size_x
+            beam_size_y = HWR.beamline.beam.get_beam_size()[1] * self.minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmZ']
+            number_lines = math.ceil((y2 - y1) / beam_size_y)
+            y2n = y1 + number_lines * beam_size_y
 
-        mpos_left_top = self.minidiff.get_centred_point_from_coord(x1, y1)
-        mpos_right_bottom = self.minidiff.get_centred_point_from_coord(x2n, y2n)
-        mpos_list = [mpos_left_top, mpos_right_bottom]
-        # screen_coord is the grid's top-left corner: that is what
-        # get_xcentring_deltas_start_end_mm, Grid.as_dict and the web
-        # client's DrawGridPlugin read. The centre put the mesh half a grid
-        # right of and below the loop.
-        screen_coords = [x1, y1]
+            mpos_left_top = self.minidiff.get_centred_point_from_coord(x1, y1)
+            mpos_right_bottom = self.minidiff.get_centred_point_from_coord(x2n, y2n)
+            mpos_list = [mpos_left_top, mpos_right_bottom]
+            # screen_coord is the grid's top-left corner: that is what
+            # get_xcentring_deltas_start_end_mm, Grid.as_dict and the web
+            # client's DrawGridPlugin read. The centre put the mesh half a grid
+            # right of and below the loop.
+            screen_coords = [x1, y1]
 
-        grid1 = Grid(mpos_list, screen_coords)
-        grid1.width = x2n - x1
-        grid1.height = y2n - y1
-        grid1.cell_count_fun = "zig-zag"
-        grid1.cell_h_space = -1
-        grid1.cell_height = beam_size_y
-        grid1.cell_v_space = -1
-        grid1.cell_width = beam_size_x
-        grid1.label = "Grid"
-        grid1.num_cols = number_colums
-        grid1.num_rows = number_lines
-        grid1.selected = False
-        self.graphics_manager_hwo.add_shape(grid1)
+            grid = Grid(mpos_list, screen_coords)
+            grid.width = x2n - x1
+            grid.height = y2n - y1
+            grid.cell_count_fun = "zig-zag"
+            # Cell size and spacing in microns, as the web client draws them
+            grid.cell_h_space = 0
+            grid.cell_height = HWR.beamline.beam.get_beam_size()[1] * 1000
+            grid.cell_v_space = 0
+            grid.cell_width = HWR.beamline.beam.get_beam_size()[0] * 1000
+            grid.label = "Grid"
+            grid.num_cols = number_colums
+            grid.num_rows = number_lines
+            grid.selected = False
+            grid.pinned = True
+            self.graphics_manager_hwo.add_shape(grid)
+            self.show_crystal_on_grid(grid, beam_size_x, beam_size_y)
+            self.graphics_manager_hwo.emit("shapesChanged")
+            log.info(
+                "[UC-time] grid: murko grid %.1f s (%d x %d cells, screen x %d..%d y %d..%d "
+                "of %s x %s)",
+                time.time() - t0, number_lines, number_colums, x1, x2n, y1, y2n,
+                os.getenv("MURKO_SIZEX"), os.getenv("MURKO_SIZEY"),
+            )
+            t0 = time.time()
+        else:
+            log.info("[UC] X-ray centring on %s (%d x %d cells)", grid.id, grid.num_rows, grid.num_cols)
         self.flag_is_centring = True
 
         # ---- prepare report + snapshots (setup half of do_xcentring) ----
@@ -363,14 +390,18 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.errmsg = ""
         self.emit('xcentringInfo', 'running', 'Preparing')
         HWR.beamline.transmission.set_value(self.default_transmission_xray)
-        self.prepare()
-        self.prepare_report()
-        output_directory = self.get_process_directory()
+        self.prepare(grid)
         self.moved = True
-        self.collect_snapshots(output_directory)
-        self.snapshots_to_report()
-        self.minidiff.wait_ready()
-        self.omega_mot.sync_move(self.omega_saved)
+        if report:
+            self.prepare_report()
+            log.info("[UC-time] grid: prepare + report figure %.1f s", time.time() - t0)
+            t0 = time.time()
+            output_directory = self.get_process_directory()
+            self.collect_snapshots(output_directory)
+            self.snapshots_to_report()
+            self.minidiff.wait_ready()
+            self.omega_mot.sync_move(self.omega_saved)
+            log.info("[UC-time] grid: report snapshots + omega back %.1f s", time.time() - t0)
         if not self.wait_envready():
             self.emit('xcentringInfo', 'running',
                       'Error waiting for environment. Cannot continue')
@@ -385,8 +416,9 @@ class PX1XrayCentring(AbstractXrayCentring):
         Exchange) rather than an unload followed by a plain load.
         """
         try:
-            self.graphics_manager_hwo.clear_all()
-            self.graphics_manager_hwo._shapes = {}
+            # The web client's sample view: graphics_manager_hwo is still the
+            # Qt4 one when no grid scan ran (e.g. failed optical centring)
+            HWR.beamline.sample_view.clear_all()
         except Exception:
             log.exception("Error clearing graphics at end of unattended collect")
         self.found_spots = False
@@ -451,6 +483,106 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         return x1, y1, x2, y2
 
+    def show_crystal_on_grid(self, grid, cell_width, cell_height):
+        """Colour the grid cells green on the crystal murko saw, red off it.
+
+        For display only: the whole grid is still scanned and analysed. A
+        cell is on the crystal when any pixel of it is. The crystal outline
+        is kept on the grid (crystal_outline, points relative to its top-left
+        corner) so the web client draws it with the grid and moves it along.
+        cell_width/cell_height are in pixels. Without a crystal mask from
+        murko every cell is green.
+        """
+        mask = self.minidiff.crystal_mask
+        x1, y1 = grid.screen_coord[:2]
+        on = np.ones((grid.num_rows, grid.num_cols), dtype=bool)
+        grid.crystal_outline = []
+
+        if mask is not None:
+            for (row, col), _ in np.ndenumerate(on):
+                top = max(int(y1 + row * cell_height), 0)
+                left = max(int(x1 + col * cell_width), 0)
+                on[row, col] = mask[
+                    top:max(int(y1 + (row + 1) * cell_height), 0),
+                    left:max(int(x1 + (col + 1) * cell_width), 0),
+                ].any()
+            contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+            if contours:
+                outline = cv2.approxPolyDP(max(contours, key=cv2.contourArea), 1.5, True)
+                grid.crystal_outline = [
+                    [int(x - x1), int(y - y1)] for x, y in outline.reshape(-1, 2)
+                ]
+
+        log.info(
+            "[UC] %d of %d grid cells on the crystal%s",
+            on.sum(), on.size, "" if mask is not None else " (murko gave no crystal mask)",
+        )
+        self.graphics_manager_hwo.set_grid_data(
+            grid.id,
+            {
+                index: [index, self.on_crystal_rgb if cell else self.off_crystal_rgb]
+                for index, cell in enumerate(on.flat, start=1)
+            },
+            None,
+        )
+
+    def show_spots_on_shape(self, shape, spots):
+        """Colour the cells of a grid (mesh, or the 1D grid of a line) by spots.
+
+        spots has one value per cell, row by row from the top-left corner
+        (the order the report uses). Cells without spots keep their colour.
+        """
+        spots = np.asarray(spots).reshape(-1)
+        most = spots.max() if spots.size else 0
+        if most <= 0:
+            return
+        cmap = cm.get_cmap(self.mpl_colormap)
+        # Few spots dark red, most spots white-yellow: readable on the video
+        result = {
+            index: [index, [int(255 * c) for c in cmap(0.35 + 0.65 * value / most)[:3]]]
+            for index, value in enumerate(spots, start=1)
+            if value > 0
+        }
+        self.graphics_manager_hwo.set_grid_data(shape.id, result, None)
+
+    def add_line(self, index, omega):
+        """The Line of line scan index and its 1D grid, as run_helical programmed it.
+
+        The Line goes from the programmed start to the programmed end (top
+        and bottom of the scanned line) at the scan's omega; the grid over
+        it is one column as wide as the beam, one cell per image, for the
+        heatmap. Both are in the camera plane during the scan, then locked
+        on the sample and drawn as their projection. Returns the grid.
+        """
+        (x, y_start, z_start), (_, y_end, z_end) = self.helical_start, self.helical_end
+        mpos_list = [
+            {"phi": omega, "phiy": x, "sampy": y_start, "phiz": y_start, "sampx": z_start},
+            {"phi": omega, "phiy": x, "sampy": y_end, "phiz": y_end, "sampx": z_end},
+        ]
+        beam_width = HWR.beamline.beam.get_beam_size()[0]
+        # The grid's top-left and bottom-right corners: a larger phiy is
+        # further left on screen
+        corners = [
+            dict(mpos_list[0], phiy=x + beam_width / 2.0),
+            dict(mpos_list[1], phiy=x - beam_width / 2.0),
+        ]
+        to_screen = self.minidiff.motor_positions_to_screen
+        line = Line(mpos_list, [pos for mpos in mpos_list for pos in to_screen(mpos)])
+        grid = Grid(corners, [pos for mpos in corners for pos in to_screen(mpos)])
+        # Sizes in pixels and, for the cells, in microns
+        grid.width = beam_width * self.minidiff.pixels_per_mm_x
+        grid.height = self.helical_y_extent * self.minidiff.pixels_per_mm_y
+        grid.cell_width = beam_width * 1000
+        grid.cell_height = self.helical_y_extent / self.helical_nimgs * 1000
+        grid.cell_h_space = grid.cell_v_space = 0
+        grid.num_cols, grid.num_rows = 1, self.helical_nimgs
+        grid.name = "+%d" % (self.omega_relative * (index + 1))
+        for shape in (line, grid):
+            shape.selected = False
+            shape.pinned = True
+            self.graphics_manager_hwo.add_shape(shape)
+        return grid
+
     def is_user_enabled(self):
         return self.user_enabled
 
@@ -480,8 +612,8 @@ class PX1XrayCentring(AbstractXrayCentring):
     def get_xcentring_deltas_start_end_mm(self):
         # Offset must be measured from the BEAM CENTER (not shape center) to each corner of the grid in pixels
         beam_pos = HWR.beamline.beam.get_beam_position_on_screen()
-        extent_dx_pix = self.shape.width
-        extent_dy_pix = self.shape.height
+        extent_dx_pix = self.mesh_grid.width
+        extent_dy_pix = self.mesh_grid.height
 
         start_dx_pix = self.shape_coords[0] - beam_pos[0]
         start_dy_pix =  self.shape_coords[1] - beam_pos[1]
@@ -489,20 +621,20 @@ class PX1XrayCentring(AbstractXrayCentring):
         end_dx_pix = self.shape_coords[0] + extent_dx_pix - beam_pos[0]
         end_dy_pix = self.shape_coords[1] + extent_dy_pix - beam_pos[1]
 
-        """extent_dy_pix =  self.shape.height
+        """extent_dy_pix =  self.mesh_grid.height
         cent_x_pix = self.shape_coords[0] + extent_dx_pix/2
         cent_y_pix = self.shape_coords[1] + extent_dy_pix/2
         start_dx_pix = self.shape_coords[0] - cent_x_pix
         start_dy_pix = self.shape_coords[1] - cent_y_pix
-        end_dx_pix = self.shape_coords[0] + self.shape.width - cent_x_pix
-        end_dy_pix = self.shape_coords[1] + self.shape.height - cent_y_pix"""
+        end_dx_pix = self.shape_coords[0] + self.mesh_grid.width - cent_x_pix
+        end_dy_pix = self.shape_coords[1] + self.mesh_grid.height - cent_y_pix"""
 
-        start_dx_mm = -start_dx_pix / float(self.shape.pixels_per_mm[0])
-        start_dy_mm = start_dy_pix / float(self.shape.pixels_per_mm[1])
-        end_dx_mm = -end_dx_pix / float(self.shape.pixels_per_mm[0])
-        end_dy_mm = end_dy_pix / float(self.shape.pixels_per_mm[1])
-        extent_dx_mm = extent_dx_pix / float(self.shape.pixels_per_mm[0])
-        extent_dy_mm = extent_dy_pix / float(self.shape.pixels_per_mm[1])
+        start_dx_mm = -start_dx_pix / float(self.mesh_grid.pixels_per_mm[0])
+        start_dy_mm = start_dy_pix / float(self.mesh_grid.pixels_per_mm[1])
+        end_dx_mm = -end_dx_pix / float(self.mesh_grid.pixels_per_mm[0])
+        end_dy_mm = end_dy_pix / float(self.mesh_grid.pixels_per_mm[1])
+        extent_dx_mm = extent_dx_pix / float(self.mesh_grid.pixels_per_mm[0])
+        extent_dy_mm = extent_dy_pix / float(self.mesh_grid.pixels_per_mm[1])
 
         return start_dx_mm, start_dy_mm, end_dx_mm, end_dy_mm, extent_dx_mm, extent_dy_mm
 
@@ -510,8 +642,8 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         self.waiting_grid = False
 
-        nlines = self.shape.num_rows
-        nimgs = self.shape.num_cols # per line
+        nlines = self.mesh_grid.num_rows
+        nimgs = self.mesh_grid.num_cols # per line
 
         start_dx, start_dy, end_dx, end_dy, extent_x, extent_y = \
               self.get_xcentring_deltas_start_end_mm()
@@ -527,7 +659,7 @@ class PX1XrayCentring(AbstractXrayCentring):
             return
 
         self.mesh_nb_lines = nlines
-        self.mesh_img_per_line = self.shape.num_cols
+        self.mesh_img_per_line = self.mesh_grid.num_cols
 
         self.mesh_dx_start = start_dx
         self.mesh_dy_start = start_dy
@@ -585,53 +717,36 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.close_report_display()
 
     # MAIN CENTRING routine
-    def  do_xcentring(self, showReport=True, transmission=25):
-        """Thin orchestrator: mesh + helical scans + centring fit.
+    def do_xcentring(self):
+        """Mesh + line scans + centring fit, the centred point ends on the beam.
 
-        Kept for backward compatibility / manual use. Assumes
-        begin_centring_session() has already prepared the grid, report and
-        snapshots. Preserves the legacy one-shot retry (re-runs the scans, not
-        the setup) and the no-spots early returns. The decomposed queue
-        pipeline calls run_grid_scan/run_line_scan/finalize_centring directly
-        instead, with per-phase retry in the entries.
+        Run by execute() (X-ray centring task) after begin_centring_session().
+        The unattended collect runs the same steps as separate tasks.
+        Raises when a scan finds no spots.
         """
         try:
             if not self.run_grid_scan():
-                self.finish_centring()
-                HWR.beamline.sample_changer._wait_device_ready(200)
-                return
+                raise RuntimeError("X-ray centring: no spots in the grid scan")
 
             self.emit('xcentringInfo', 'running', 'Helical phase')
             for i in range(self.nb_helical_scans):
                 if not self.run_line_scan(i):
-                    self.found_spots = False
-                    return
-
-            if None in self.Y:
-                self.emit('xcentringInfo', 'running', 'No spots in helical analysis')
-                self.finish_centring()
-                self.found_spots = False
-                self.log_msg("NO SPOTS IN HELICAL ????? !!!!!! This shouldn't happen !")
-                HWR.beamline.sample_changer._wait_device_ready(200)
-                return
+                    raise RuntimeError("X-ray centring: no spots in line scan %d" % (i + 1))
 
             self.finalize_centring()
-
-        except BaseException as e:
-            import traceback
-            self.errmsg = str(e)
-            self.errmsg = traceback.format_exc()
-            log.debug(self.errmsg)
-            #try again :
-            try :
-                log.warning("First attempt at do_xraycentring failed. Attempting a secound time .... ")
-                self.do_xcentring(showReport=False)
-            except:
-                raise(e)
-            # raising error only after a secound attempt at do_xcentring
-
         finally:
             self.flag_is_centring = False
+
+    def execute(self):
+        """X-ray centring task: centre the sample on the grid the user drew."""
+        model = self._queue_entry.get_data_model()
+        grid = HWR.beamline.sample_view.get_shape(model.shape)
+        if grid is None:
+            raise RuntimeError("X-ray centring: grid %s not found" % model.shape)
+        self.begin_centring_session(model.path_template.get_prefix(), grid=grid)
+        self.do_xcentring()
+        # Back to the camera, with its light, to show the centred sample
+        self.go_to_sampleview()
 
     def run_grid_scan(self):
         """Run the 2D mesh scan + analysis and move to the best mesh position.
@@ -643,13 +758,23 @@ class PX1XrayCentring(AbstractXrayCentring):
         """
         if not self.only_helical:
             self.emit('xcentringInfo', 'running', 'Running mesh scan')
+            t0 = time.time()
             self.run_mesh()
             self.minidiff.wait_device_ready(timeout=20)
             self.zero_sgonaxis()
+            log.info(
+                "[UC-time] grid: mesh %.1f s (%d images, %.3f s each)",
+                time.time() - t0, self.mesh_nb_lines * self.mesh_img_per_line,
+                self.mesh_exptime,
+            )
+            t0 = time.time()
             x, y, spots = self.do_mesh_analysis()
-            axsnap = self.ax_snap[0]
-            axheat = self.ax_heat[0]
-            self.mesh_heatmap_report(axsnap, axheat, spots)
+            log.info("[UC-time] grid: spot finding %.1f s", time.time() - t0)
+            if self.fig:
+                t0 = time.time()
+                self.mesh_heatmap_report(self.ax_snap[0], self.ax_heat[0], spots)
+                log.info("[UC-time] grid: heatmap report %.1f s", time.time() - t0)
+            self.show_spots_on_shape(self.mesh_grid, spots)
 
             if None in [x, y]:
                 self.emit('xcentringInfo', 'running', 'No result from mesh analysis')
@@ -686,8 +811,27 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.emit('xcentringInfo', 'running', 'Running helical scan %s' % (index + 1))
         omega = self.omega_saved + self.omega_relative * (index + 1)
 
+        t0 = time.time()
         self.run_helical(omega, index + 1)
+        # Drawn on the line about to be scanned, before the scan
+        self.lines.append(self.add_line(index, omega))
+        self.graphics_manager_hwo.emit("shapesChanged")
+        self._run_collect_server("helical %d" % (index + 1))
+        log.info("[UC-time] line %d: scan %.1f s", index + 1, time.time() - t0)
+        # Grid and line projected at the same omega: both locked on the
+        # sample, the line must fall inside the grid's projected height
+        log.info(
+            "[UC] line %d at omega %.1f: grid y %s, line y %s", index + 1,
+            self.omega_mot.get_position(),
+            *(
+                ["%.0f" % self.minidiff.motor_positions_to_screen(cp.as_dict())[1]
+                 for cp in shape.cp_list]
+                for shape in (self.mesh_grid, self.lines[-1])
+            ),
+        )
+        t0 = time.time()
         best_y, spots = self.do_helical_analysis(index)
+        log.info("[UC-time] line %d: spot finding %.1f s", index + 1, time.time() - t0)
 
         # 0.0 is a valid result (peak on the axis); only None means no spots.
         if best_y is None:
@@ -702,9 +846,12 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.emit('xcentringInfo', 'running', '  / best Y found at %s' % best_y)
         self.log_msg("helical%d        / omega %3.4f / best_y %s (pixels)" % (index + 1, omega, best_y))
 
-        ax_snap = self.ax_snap[index + 1]
-        ax_heat = self.ax_heat[index + 1]
-        self.helical_heatmap_report(ax_snap, ax_heat, index, spots)
+        if self.fig:
+            self.helical_heatmap_report(
+                self.ax_snap[index + 1], self.ax_heat[index + 1], index, spots
+            )
+        if index < len(self.lines):
+            self.show_spots_on_shape(self.lines[index], spots)
         return True
 
     def finalize_centring(self):
@@ -721,6 +868,11 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.move_motors(cpos)
         self.emit('xcentringInfo', 'running', 'Registering centered position')
         self.register_center_position(cpos)
+        shapes = self.graphics_manager_hwo.get_shapes()
+        log.info(
+            "[UC] overlay: %d shapes on the sample view (%s)",
+            len(shapes), ", ".join(shape.id for shape in shapes),
+        )
         self.flag_is_centring = False
         if not self.only_helical and self.fig:
             self.fig.savefig(self.report_image)
@@ -810,17 +962,13 @@ class PX1XrayCentring(AbstractXrayCentring):
         return p1
 
     # run functions
-    def prepare(self):
+    def prepare(self, grid):
+        """Set up the scans of the mesh grid begin_centring_session built."""
         self.set_base_directories()
 
-        self.shape = self.graphics_manager_hwo.shapes
-        grid_names = [name for name in self.shape.keys() if name.startswith("G")]
-        if not grid_names:
-            raise RuntimeError ("PX1XrayCentring: no grid found in SampleView")
-        self.shape_name = grid_names[-1]
-        self.shape_coords = self.shape[self.shape_name].screen_coord
-
-        self.shape = self.shape[self.shape_name]
+        self.mesh_grid = grid
+        # Screen position at the mesh omega, before any rotation moves it
+        self.shape_coords = list(grid.screen_coord)
 
         self.best_position = None
         self.mesh_results = None
@@ -832,12 +980,12 @@ class PX1XrayCentring(AbstractXrayCentring):
         # calculate scene range in motor coordinates
         #self.scene_size = self.graphics_manager_hwo.get_scene_size_mm()
 
-        self.left = self.phiy_saved + self.shape.width/2.0
-        self.right = self.phiy_saved - self.shape.width/2.0
+        self.left = self.phiy_saved + self.mesh_grid.width/2.0
+        self.right = self.phiy_saved - self.mesh_grid.width/2.0
 
 
-        self.top = self.ps_y_saved + self.shape.height/2.0
-        self.bottom = self.ps_y_saved - self.shape.height/2.0
+        self.top = self.ps_y_saved + self.mesh_grid.height/2.0
+        self.bottom = self.ps_y_saved - self.mesh_grid.height/2.0
         self.total_range=[self.left, self.right, self.top, self.bottom]
         snapshot_0 = {'name': 'mesh', 'ps_y_saved': self.ps_y_saved, 'top': self.top, 'bottom': self.bottom, 'range': self.total_range }
 
@@ -846,8 +994,8 @@ class PX1XrayCentring(AbstractXrayCentring):
         for i in range(self.nb_helical_scans):
             omega = self.omega_saved +  self.omega_relative * (i+1)
             ps_y_saved, ps_z_saved = self.calc_pseudo(self.sampy_saved, self.sampx_saved, omega_pos=omega)
-            top = ps_y_saved + self.shape.height/2.0
-            bottom = ps_y_saved - self.shape.height/2.0
+            top = ps_y_saved + self.mesh_grid.height/2.0
+            bottom = ps_y_saved - self.mesh_grid.height/2.0
             total_range=[self.left, self.right, top, bottom]
             snapshot_info = {'name': 'helical%d' % (i+1),'ps_y_saved': ps_y_saved, 'top': top, 'bottom': bottom, 'range': total_range }
             self.snapshot_info.append(snapshot_info)
@@ -863,6 +1011,25 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         self.set_grid_and_continue()
         self.calculate_mesh()
+
+        # Lock the grid on the plane the mesh scans: its corners from the mesh
+        # program, as add_line builds the lines from the helical one. The
+        # corners get_centred_point_from_coord gave the clicked rectangle
+        # stayed on the camera plane when omega turned.
+        corners = []
+        for x, y in ((self.mesh_x_start, self.mesh_y_start), (self.mesh_x_end, self.mesh_y_end)):
+            sampy, sampx = self.calc_y_z(y, self.ps_z_saved, omega_pos=self.omega_saved)
+            corners.append(
+                {"phi": self.omega_saved, "phiy": x, "sampy": sampy, "phiz": sampy, "sampx": sampx}
+            )
+        log.info(
+            "[UC] grid corners: clicked %s -> scanned %s",
+            [cp.as_dict() for cp in grid.cp_list], corners,
+        )
+        grid.move_to_mpos(corners)
+        grid.cp_list[0].index = grid.name
+        grid.update_position(self.minidiff.motor_positions_to_screen)
+        self.graphics_manager_hwo.emit("shapesChanged")
 
         self.print_current_positions(title="INITIAL")
         self.fill_position_grid()
@@ -1009,6 +1176,8 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         start_pos = x_start, y_start, z_start
         end_pos = x_end, y_end, z_end
+        # kept for the strip run_line_scan draws on this line
+        self.helical_start, self.helical_end = start_pos, end_pos
 
         image_width = 1.0/self.helical_nimgs
 
@@ -1055,7 +1224,6 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.log_msg("          nimgs:  %d" % self.collect_dev.nimages)
         self.log_msg("     imageWidth:  %d" % self.collect_dev.imageWidth)
         self.log_msg(" exposurePeriod:  %d" % self.collect_dev.exposurePeriod)
-        self._run_collect_server("helical %d" % scan_no)
 
     collect_start_timeout = 10  # s for the collect server to report RUNNING
 
@@ -1077,6 +1245,11 @@ class PX1XrayCentring(AbstractXrayCentring):
         leaving RUNNING - after it was seen entering it, so a state read just
         after start() cannot pass for the end.
         """
+        # The axes the scan moves, before and after: the overlay follows
+        # xOffset/yOffset/zOffset + x/y/z (PX1MiniDiff.motor_positions_to_screen)
+        axes = ("xOffset", "yOffset", "zOffset", "x", "y", "z")
+        log.info("[UC] %s axes before: %s", what, ", ".join(
+            "%s=%.4f" % (a, self.smargon_hwo.get_position(a)) for a in axes))
         with self.smargon_hwo.procedure(what):
             self.collect_dev.prepareCollect()
             self.collect_dev.start()
@@ -1093,6 +1266,8 @@ class PX1XrayCentring(AbstractXrayCentring):
                 what="collect server done (%s)" % what,
             ):
                 raise RuntimeError("PX1XrayCentring: %s did not end in %s s" % (what, timeout))
+        log.info("[UC] %s axes after: %s", what, ", ".join(
+            "%s=%.4f" % (a, self.smargon_hwo.get_position(a)) for a in axes))
 
     def wait_collect_ready(self,timeout=480):
         t0 = time.time()
@@ -1320,8 +1495,8 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         self.emit("centringInProgress", False)
         if p_dict:
-            p_dict["beam_x"] = self.shape.beam_pos[0]
-            p_dict["beam_y"] = self.shape.beam_pos[1]
+            p_dict["beam_x"] = self.mesh_grid.beam_pos[0]
+            p_dict["beam_y"] = self.mesh_grid.beam_pos[1]
             p_dict["zoom"] = HWR.beamline.diffractometer.zoom.get_value()
             cpos = queue_model_objects.CentredPosition(p_dict)
 
@@ -1335,6 +1510,7 @@ class PX1XrayCentring(AbstractXrayCentring):
 
             point = self.graphics_manager_hwo.add_shape_from_mpos([cpos.as_dict()], screen_pos ,"P")
             self.graphics_manager_hwo.add_shape(point)
+            self.graphics_manager_hwo.emit("shapesChanged")
             #cpos.set_index(point.index)
             return point
 
@@ -1477,7 +1653,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.lightarm_hwo.adjustLightLevel()
         gevent.sleep(2) # allow time to refresh display after
         '''
-        snapshot_name = '%s_snapshot_0.png' % self.get_prefix()
+        snapshot_name = '%s_snapshot_0.jpg' % self.get_prefix()
         snapshot_filename = os.path.join(output_directory, snapshot_name)
 
         self.save_snapshot(snapshot_filename)
@@ -1486,7 +1662,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         for i in range(self.nb_helical_scans):
             self.move_omega(self.omega_relative)
             gevent.sleep(0.1)
-            snapshot_name = '%s_snapshot_%d.png' % (self.get_prefix(), self.omega_relative * (i+1))
+            snapshot_name = '%s_snapshot_%d.jpg' % (self.get_prefix(), self.omega_relative * (i+1))
             snapshot_filename = os.path.join(output_directory, snapshot_name)
             self.save_snapshot(snapshot_filename)
             self.snapshot_files.append(snapshot_filename)

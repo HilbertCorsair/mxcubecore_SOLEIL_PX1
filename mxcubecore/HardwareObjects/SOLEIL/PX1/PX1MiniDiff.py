@@ -5,6 +5,7 @@ import gevent.event
 import time
 import os
 import cv2
+import numpy as np
 from redis_camera import camera
 from imageio import imwrite
 try:
@@ -67,6 +68,10 @@ class PX1MiniDiff(GenericDiffractometer):
         self._centring_idle.set()
         # Why the last centring failed, if it raised (see centring_done).
         self.last_centring_error = None
+        # The crystal murko saw in the last image it analysed, as a 0/1 mask
+        # in the pixels of that image; None when it saw none or this murko
+        # sends no mask. The grid task colours its cells from it.
+        self.crystal_mask = None
 
         #Attribute that holsd the "ON" "OFF" state for the light UI button
         #The button has in fact nothing to do with the light direcly
@@ -87,6 +92,11 @@ class PX1MiniDiff(GenericDiffractometer):
         self.light_arm = self.get_object_by_role('lightarm')
         self.px1conf_ho = self.get_object_by_role('px1configuration')
         self.px1env_ho = self.get_object_by_role('px1environment')
+        self.connect(self.px1env_ho, "phaseChanged", self._env_phase_changed)
+        try:
+            self._env_phase_changed(self.px1env_ho.get_current_phase())
+        except Exception:
+            logging.getLogger("HWR").exception("PX1MiniDiff: cannot read the phase")
         self.pixels_per_mm_x = 0
         self.beam_x = None
         self.beam_y = None
@@ -102,6 +112,7 @@ class PX1MiniDiff(GenericDiffractometer):
                 GenericDiffractometer.PHASE_CENTRING,
                 GenericDiffractometer.PHASE_COLLECTION,
                 GenericDiffractometer.PHASE_DEFAULT,
+                "VISU_SAMPLE",
                 GenericDiffractometer.PHASE_UNKNOWN,
                 GenericDiffractometer.PHASE_PARTY,]
 
@@ -261,6 +272,16 @@ class PX1MiniDiff(GenericDiffractometer):
         mhost, mport = self._murko_address()
         analysis = self.__get_predictions__(request_args, host=mhost, port = mport)
         descriptions = analysis['descriptions'][0]
+
+        crystal = descriptions.get("crystal")
+        self.crystal_mask = None
+        if isinstance(crystal, dict) and crystal.get("present") and crystal.get("notion_mask") is not None:
+            # notion_mask is at murko's prediction size: scale it to the image
+            self.crystal_mask = cv2.resize(
+                np.asarray(crystal["notion_mask"], dtype=np.uint8),
+                (int(os.getenv("MURKO_SIZEX")), int(os.getenv("MURKO_SIZEY"))),
+                interpolation=cv2.INTER_NEAREST,
+            )
 
         analysis_good = descriptions['present']
         y_center_aoi, x_center_aoi = -1, -1
@@ -758,46 +779,65 @@ class PX1MiniDiff(GenericDiffractometer):
         # change moves the Smargon - goto_phase waits for both and holds the
         # goniometer gate meanwhile. The int mapping above is already
         # EnvironmentPhase's, so this is like for like.
-        self.px1env_ho.goto_phase(translation_to_env[phase], timeout or 60)
+        # strip: PHASE_CENTRING is "CENTRING " (trailing space)
+        self.px1env_ho.goto_phase(translation_to_env[phase.strip()], timeout or 60)
         self.update_backlight()
+        # The supervisor leaves the light at its own (dim) level: the zoom's
+        # level, as prepare_centring does
+        if phase.strip() in ("CENTRING", "VISU_SAMPLE"):
+            self.light_arm._adjust_light_level()
+
+    # Supervisor phase (currentPhase, "_" and spaces dropped) -> phase_list
+    env_phases = {
+        "TRANSFER": GenericDiffractometer.PHASE_TRANSFER,
+        "CENTRING": GenericDiffractometer.PHASE_CENTRING,
+        "COLLECT": GenericDiffractometer.PHASE_COLLECTION,
+        "DEFAULT": GenericDiffractometer.PHASE_DEFAULT,
+        "VISUSAMPLE": "VISU_SAMPLE",
+    }
+
+    def _env_phase_changed(self, env_phase):
+        """current_phase (get_current_phase) and phaseChanged for the web
+        client follow the supervisor; any other supervisor phase is UNKNOWN."""
+        key = str(env_phase).replace("_", "").replace(" ", "").upper()
+        self.current_phase = self.env_phases.get(key, GenericDiffractometer.PHASE_UNKNOWN)
+        self.emit("phaseChanged", (self.current_phase,))
 
     def prepare_centring(self, timeout=20):
-        env_state = self.px1env_ho.get_state()
+        # goto_centring_phase blocks until the supervisor has stopped moving
+        # (PX1Environment._run_phase); readyForCentring can trail it.
         self.px1env_ho.goto_centring_phase()
-        if env_state != "ON" and not self.px1env_ho.ready_for_centring():
-            self.px1env_ho.goto_centring_phase()
-            gevent.sleep(0.1)
-        if not self.px1env_ho.ready_for_centring():
-            t0 = time.time()
-            while True:
-                env_state = self.px1env_ho.get_state()
-                if env_state != "RUNNING" and self.px1env_ho.ready_for_centring():
-                    break
-                if time.time() - t0 > timeout:
-                    logging.getLogger("HWR").debug("timeout sending supervisor to sample view phase")
-                    break
-                gevent.sleep(0.1)
+        wait_until(self.px1env_ho.ready_for_centring, timeout, what="CENTRING phase")
         self.light_arm._adjust_light_level()
 
     def mount_finished(self, wash=False):
-        if not wash:
-            self.move_pin_length()
+        """After a transfer: supervisor to CENTRING, then phiy to the pin length.
+
+        Called by PX1Cryotong._do_load inside the sample-load goniometer
+        procedure. A failure here is shown to the operator but does not fail the
+        mount: the pin is on the goniometer either way.
+        """
+        log = logging.getLogger("HWR")
+        try:
+            log.info("[mount] supervisor -> CENTRING")
+            self.prepare_centring()
+            if not wash:
+                self.move_pin_length()
+            log.info("[mount] goniometer ready for centring")
+        except Exception:
+            logging.getLogger("user_level_log").exception(
+                "Sample mounted, but CENTRING phase / pin length move failed"
+            )
 
     def move_pin_length(self):
-        try:
-            pin_length_pos = float(self.px1conf_ho.get_pin_length())
-            goto = float(pin_length_pos)
-            logging.getLogger("HWR").debug(f"PX1MiniDiff --->  pin length value is: {pin_length_pos}")
-            if abs(goto) > 4:
-                logging.getLogger("HWR").debug(" pin length position %s is maybe too big?" % goto)
-                return
-
-            mot_phiy = self.motor_hwobj_dict.get("phiy")
-            mot_phiy.move(goto)
-        except:
-            import traceback
-            logging.getLogger("HWR").debug(" cannot move to pin length ")
-            logging.getLogger("HWR").debug( traceback.format_exc() )
+        goto = float(self.px1conf_ho.get_pin_length())
+        if abs(goto) > 4:
+            logging.getLogger("HWR").warning(
+                "[mount] pin length position %s looks too big, phiy not moved", goto
+            )
+            return
+        logging.getLogger("HWR").info("[mount] phiy -> pin length %s", goto)
+        self.motor_hwobj_dict["phiy"].move(goto, wait=True)
 
     def smargon_state_changed(self, value):
         if value != self.smargon_state:
@@ -1088,6 +1128,8 @@ class PX1MiniDiff(GenericDiffractometer):
                 self.update_zoom_calibration()
             except Exception:
                 log.exception("PX1MiniDiff: zoom calibration update failed")
+            # And it starts lit at the new zoom's level (waited for)
+            self.light_arm._adjust_light_level()
         return reached
 
     def wait_fresh_frame(self, frames=2, timeout=3):
@@ -1286,9 +1328,18 @@ class PX1MiniDiff(GenericDiffractometer):
 
         phi_angle = self.get_omega_position()
 
-        sampx_pos = self.motor_hwobj_dict['sampx'].get_position()
-        sampy_pos = self.motor_hwobj_dict['sampy'].get_position()
-        phiy_pos = self.motor_hwobj_dict['phiy'].get_position()
+        # The collect server rasters the mesh on the Smargon x/y/z axes, on
+        # top of the offsets (zero_sgonaxis puts them back to 0 after it):
+        # the sample is at offset + x/y/z. The last polled values: no device
+        # read, and not get_position, which would update the cache
+        # Smargon.position_changed compares against.
+        x, y, z = (
+            self.smargon.motor_channels[axis].value or 0.0
+            for axis in ("x", "y", "z")
+        )
+        sampx_pos = self.motor_hwobj_dict['sampx'].get_position() + z
+        sampy_pos = self.motor_hwobj_dict['sampy'].get_position() + y
+        phiy_pos = self.motor_hwobj_dict['phiy'].get_position() + x
 
         sampx = sampx_c -sampx_pos
         sampy = sampy_c -sampy_pos
@@ -1323,15 +1374,13 @@ class PX1MiniDiff(GenericDiffractometer):
         cosphi = math.cos(math.radians(phi_angle))
         sinphi = math.sin(math.radians(phi_angle))
 
-        #rot_matrix = np.matrix([cosphi, -sinphi, sinphi, cosphi])
-#
-#        rot_matrix.shape = (2,2)
-#        inv_matrix = np.array(rot_matrix.I)
-
-        dsampx = dx * cosphi + dy * sinphi
-        dsampy = -dx * sinphi + dy * cosphi
-
-        #dsampx, dsampy = np.dot( np.array([0,dy]), inv_matrix )
+        # The point in the camera plane: the horizontal offset is along the
+        # rotation axis (phiy) only, the vertical one is shared by sampx and
+        # sampy by the omega angle - as move_to_beam does. Putting dx into
+        # sampx/sampy as well gave the point a depth, invisible at this omega
+        # but wrong in projection at any other.
+        dsampx = dy * sinphi
+        dsampy = dy * cosphi
 
         sampx += dsampx
         sampy += dsampy

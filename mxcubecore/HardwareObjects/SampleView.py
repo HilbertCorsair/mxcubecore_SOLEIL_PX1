@@ -22,9 +22,12 @@ __license__ = "LGPLv3+"
 
 
 import base64
+import logging
 import copy
 from functools import reduce
 from io import BytesIO
+
+import gevent
 
 import numpy as np
 from PIL import Image
@@ -73,35 +76,63 @@ class SampleView(AbstractSampleView):
         self._last_oav_image = None
 
         self.hide_grid_threshold = self.get_property("hide_grid_threshold", 5)
+        # Each Smargon axis tick reaches every SmargonAxis as a stateChanged,
+        # so the motor signals come in bursts (~200/s while a mesh is
+        # rastered). The shapes are recomputed and sent at most this often.
+        self.shape_update_interval = self.get_property("shape_update_interval", 0.1)
+        self._shape_update_pending = None
+        self._last_shape_positions = None
+
+        # Roles can share one hardware object (sampy and phiz on PX1): connect
+        # it once.
+        connected = set()
         for motor_name, motor_ho in HWR.beamline.diffractometer.get_motors().items():
-            print (f"Connecting and updating position off: {motor_name}")
-            if motor_ho:
+            if motor_ho and id(motor_ho) not in connected:
+                connected.add(id(motor_ho))
                 try:
                     motor_ho.connect("stateChanged", self._update_shape_positions)
-                except Exception as e :
-                    print (f"Failed for {motor_name}: {e}")
-
+                except Exception:
+                    logging.getLogger("HWR").exception(
+                        "SampleView: could not connect to %s", motor_name
+                    )
 
     def _update_shape_positions(self, *args, **kwargs):
+        """Recompute the shapes' screen positions, at most every
+        shape_update_interval: the first signal arms a timer, the ones inside
+        the window are dropped, the timer uses the newest motor positions.
+        shapesChanged is only emitted when a shape moved, faded or hid.
+        """
+        if not kwargs.pop("now", False):
+            if self._shape_update_pending is None:
+                self._shape_update_pending = gevent.spawn_later(
+                    self.shape_update_interval,
+                    self._update_shape_positions,
+                    now=True,
+                )
+            return
 
-
-        try :
+        self._shape_update_pending = None
+        try:
+            positions = []
             for shape in self.get_shapes():
-                shape.update_position(HWR.beamline.diffractometer.motor_positions_to_screen)
+                shape.update_position(
+                    HWR.beamline.diffractometer.motor_positions_to_screen
+                )
+                positions.append(
+                    (
+                        shape.id,
+                        tuple(shape.screen_coord or ()),
+                        getattr(shape, "fade", None),
+                        getattr(shape, "state", None),
+                    )
+                )
 
-            self.emit("shapesChanged")
-        except :
-            print ('c'*50, 'ERROR')
-            #import pdb ; pdb.set.trace()
+            if positions != self._last_shape_positions:
+                self._last_shape_positions = positions
+                self.emit("shapesChanged")
+        except Exception:
+            logging.getLogger("HWR").exception("SampleView: could not update the shapes")
 
-        '''def _update_shape_positions(self, *args, **kwargs):
-            shapes_updated = False
-
-            for shape in self.get_shapes():
-                previous_screen_coord = shape.screen_coord
-                shape.update_position(HWR.beamline.diffractometer.motor_positions_to_screen)
-
-            self.emit("shapesChanged")'''
     def stop_stream(self):
         self._camera.stop_streaming()
 
@@ -363,7 +394,7 @@ class SampleView(AbstractSampleView):
         Returns:
             (list[Shape]) All the shapes
         """
-        return self.shapes.values()
+        return list(self.shapes.values())
 
     def get_points(self):
         """
@@ -525,6 +556,12 @@ class Shape(object):
         self.selected = False
         self.refs = []
         self.shapes_hw_object = None
+        # How far omega is from the shape's own: 0 within hide_grid_threshold,
+        # 1 facing away. A grid is hidden when it is not 0, unless pinned
+        # (unattended collect overlay): then it keeps following the sample,
+        # drawn faded by it.
+        self.fade = 0.0
+        self.pinned = False
 
         self.add_cp_from_mp(mpos_list)
         print("Init Shape")
@@ -552,6 +589,16 @@ class Shape(object):
         spos_list = [transform(cp.as_dict()) for cp in self.cp_list]
         spos_list = tuple([pos for l in spos_list for pos in l])
         self.screen_coord = spos_list
+
+        phi = self.cp_list[0].phi
+        if phi is None:  # a shape without an omega has nothing to fade by
+            self.fade = 0.0
+            return
+        phi_pos = HWR.beamline.diffractometer.omega.get_value() % 360
+        _d = abs((phi % 360) - phi_pos)
+        _d = min(_d, 360 - _d)
+        threshold = getattr(self.shapes_hw_object, "hide_grid_threshold", 5)
+        self.fade = 0.0 if _d <= threshold else _d / 180.0
 
     def add_cp_from_mp(self, mpos_list):
         for mp in mpos_list:
@@ -701,18 +748,13 @@ class Grid(Shape):
 
 
     def update_position(self, transform):
-        phi_pos = HWR.beamline.diffractometer.omega.get_value() % 360
-        _d = abs((self.get_centred_position().phi % 360) - phi_pos)
-
         if self.user_state == "HIDDEN":
             self.state = "HIDDEN"
             return
 
-        if min(_d, 360 - _d) > self.shapes_hw_object.hide_grid_threshold:
-            self.state = "HIDDEN"
-        else:
-            super(Grid, self).update_position(transform)
-            self.state = "SAVED"
+        super(Grid, self).update_position(transform)
+        # Hidden away from its omega, unless pinned (see Shape.fade)
+        self.state = "HIDDEN" if self.fade and not self.pinned else "SAVED"
 
     def get_centred_position(self):
         return self.cp_list[0]

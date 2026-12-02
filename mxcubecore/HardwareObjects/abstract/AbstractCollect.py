@@ -201,6 +201,9 @@ class AbstractCollect(HardwareObject, object):
         )
         self.emit("progressInit", ("Collection", 100, False))
         self.collection_id = None
+        # [UC-time]: seconds per step, to tell acquisition from overhead
+        timing = logging.getLogger("HWR")
+        t0 = time.time()
 
         try:
             # ----------------------------------------------------------------
@@ -209,6 +212,8 @@ class AbstractCollect(HardwareObject, object):
             self.open_detector_cover()
             self.open_safety_shutter()
             self.open_fast_shutter()
+            timing.info("[UC-time] collect: cover + shutters %.1f s", time.time() - t0)
+            t0 = time.time()
 
             # ----------------------------------------------------------------
             # Store information in LIMS
@@ -235,6 +240,8 @@ class AbstractCollect(HardwareObject, object):
 
             log.info("Collection: Storing sample info in LIMS")
             self.store_sample_info_in_lims()
+            timing.info("[UC-time] collect: LIMS store + directories %.1f s", time.time() - t0)
+            t0 = time.time()
 
             if all(
                 item is None for item in self.current_dc_parameters["motors"].values()
@@ -256,6 +263,8 @@ class AbstractCollect(HardwareObject, object):
             self.move_to_centered_position()
             self.take_crystal_snapshots()
             self.move_to_centered_position()
+            timing.info("[UC-time] collect: centred position + snapshots %.1f s", time.time() - t0)
+            t0 = time.time()
 
             # ----------------------------------------------------------------
             # Set data collection parameters
@@ -315,13 +324,13 @@ class AbstractCollect(HardwareObject, object):
             # before update_data_collection_in_lims changes them
             # TODO check why this happens
 
+            timing.info("[UC-time] collect: transmission/energy/resolution %.1f s", time.time() - t0)
+            t0 = time.time()
+
+            # The hook ends in collection_finished/collection_failed, which
+            # make the one LIMS update of this data collection.
             self.data_collection_hook()
-
-            # ----------------------------------------------------------------
-            # Store information in LIMS
-
-            log.info("Collection: Updating data collection in LIMS")
-            self.update_data_collection_in_lims()
+            timing.info("[UC-time] collect: data collection hook %.1f s", time.time() - t0)
 
         except RuntimeError as e:
             failed_msg = "Data collection failed!\n%s" % str(e)
@@ -832,9 +841,13 @@ class AbstractCollect(HardwareObject, object):
 
     def take_crystal_snapshots(self) -> None:
         """Take crystal snapshots of the currently loaded sample."""
-        number_of_snapshots = self.current_dc_parameters["take_snapshots"]
+        number_of_snapshots = int(self.current_dc_parameters["take_snapshots"] or 0)
         if self.current_dc_parameters["experiment_type"] == "Mesh":
             number_of_snapshots = 1
+        logging.getLogger("HWR").info(
+            "Collection: %d crystal snapshot(s)%s", number_of_snapshots,
+            "" if number_of_snapshots else ", none taken",
+        )
 
         snapshot_directory = self.current_dc_parameters["fileinfo"]["archive_directory"]
         if number_of_snapshots > 0 or self.current_dc_parameters.get("take_video"):
@@ -863,9 +876,11 @@ class AbstractCollect(HardwareObject, object):
                     "xtalSnapshotFullPath%i" % (snapshot_index + 1)
                 ] = snapshot_filename
 
-                #self._take_crystal_snapshot(snapshot_filename)
-                #if number_of_snapshots > 1:
-                #    HWR.beamline.diffractometer.move_omega_relative(90)
+                self._take_crystal_snapshot(snapshot_filename)
+                # 90 degrees between snapshots; do_collect moves back to the
+                # centred position after the last one
+                if snapshot_index < number_of_snapshots - 1:
+                    HWR.beamline.diffractometer.move_omega_relative(90)
 
         #if (
         #    not HWR.beamline.diffractometer.in_plate_mode()

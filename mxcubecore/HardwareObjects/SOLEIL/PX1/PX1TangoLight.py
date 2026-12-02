@@ -5,6 +5,7 @@ from typing import Optional, List, Dict, Any
 import gevent
 from mxcubecore.BaseHardwareObjects import HardwareObject
 from mxcubecore.Command.Tango import DeviceProxy
+from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
 
 logger = logging.getLogger("HWR")
 
@@ -149,9 +150,15 @@ class PX1TangoLight(HardwareObject):
         
         return True
 
-    def _zoom_changed(self, position_name: str, pos: Any, valid: bool) -> None:
+    def _zoom_changed(self, position_name: str, pos: Any, valid: bool = True) -> None:
         """
-        Handle zoom position changes.
+        Handle zoom position changes: the light to the new zoom's level.
+
+        TangoDCMotorWPositions emits predefinedPositionChanged(username, pos),
+        only for a valid position; `valid` used to be required, so the call
+        failed and the light stayed at the previous zoom's level. The level is
+        set in its own greenlet: it is waited for (up to 3 s) and this runs in
+        the zoom's channel poll.
         Args:
             position_name: Name of the position
             pos: Position value
@@ -159,24 +166,44 @@ class PX1TangoLight(HardwareObject):
         """
         if not valid:
             return
-            
+
         if self.current_state == "in":
-            self._adjust_light_level()
+            gevent.spawn(self._adjust_light_level)
 
     def _adjust_light_level(self) -> None:
-        """Adjust light level based on zoom position properties."""
+        """Set the light level of the current zoom position (zoom.xml lightLevel).
+
+        zoom.positions is keyed by position name, while get_value() may give
+        the Enum member of that name: look it up by either. A zoom without a
+        level is logged, it used to return silently.
+
+        The level is always sent and waited for: the polled position_value
+        can still hold the zoom level after the supervisor dimmed the light
+        on a phase change, and a snapshot right after a set would catch the
+        light before it got there.
+        """
         if not all([self.zoom_hwo, self.light_hwo]):
             logger.debug("Cannot adjust light level - missing hardware objects")
             return
 
         try:
-            props = self.zoom_hwo.get_properties()
-            if 'lightLevel' not in props:
+            zoom = self.zoom_hwo.get_value()
+            positions = self.zoom_hwo.positions
+            props = positions.get(zoom) or positions.get(getattr(zoom, "value", None))
+            if not props or 'lightLevel' not in props:
+                logger.warning("PX1TangoLight: no lightLevel for zoom %s", zoom)
                 return
             light_level = float(props['lightLevel'])
-            current_light = self.light_hwo.position_value   
-            if current_light != light_level:
-                logger.debug(f"Setting light level to {light_level}")
-                self.light_hwo.set_value(light_level)       
+            current_light = self.light_hwo.get_value()
+            self.light_hwo.set_value(light_level)
+            wait_until(
+                lambda: abs(float(self.light_hwo.get_value()) - light_level) <= 1,
+                3,
+                what="light at level %s" % light_level,
+            )
+            logger.info(
+                "PX1TangoLight: light %s -> %s (%s)",
+                current_light, self.light_hwo.get_value(), zoom,
+            )
         except Exception as e:
             logger.exception("Error adjusting light level: %s", str(e))
