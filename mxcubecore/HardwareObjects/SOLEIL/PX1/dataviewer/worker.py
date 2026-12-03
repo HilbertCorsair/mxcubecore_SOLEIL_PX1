@@ -26,29 +26,30 @@ import numpy as np  # noqa: E402
 import nxmx  # noqa: E402
 import spots as spot_picker  # noqa: E402
 
-cache = nxmx.DatasetCache()
+cache = nxmx.DatasetCache(decode_processes=int(os.environ.get("DATAVIEWER_DECODE_PROCESSES", "0")))
 
 
 def meta(path):
     return cache.dataset(path).meta.as_dict()
 
 
-def _pixels(arr: np.ndarray, origin, factor=1):
+def _pixels(arr: np.ndarray, origin):
     return {
         "data": np.ascontiguousarray(arr, dtype="<f4").tobytes(),
         "shape": arr.shape,
         "origin": origin,
-        "factor": factor,
     }
 
 
-def tile(path, frame, count, factor, x, y, w, h):
-    """Window of the frame max-binned by ``factor`` (a power of two)."""
-    if factor < 1 or factor & (factor - 1):
-        raise ValueError("factor must be a power of two")
-    img = cache.layer(path, frame, count, factor)
-    out, origin = nxmx.roi(img, x, y, w, h)
-    return _pixels(out, origin, factor)
+def image(path, frame, count):
+    """The whole sum at full resolution, packed for the browser (see nxmx.pack)."""
+    ds, data = cache.packed(path, frame, count)
+    return {"data": data, "shape": (ds.meta.ny, ds.meta.nx)}
+
+
+def warm(path, frame, count):
+    """Decode and pack a sum ahead of its request (next frames, live data)."""
+    cache.packed(path, frame, count)
 
 
 def roi(path, frame, count, x, y, w, h):
@@ -58,8 +59,7 @@ def roi(path, frame, count, x, y, w, h):
 
 
 def histogram(path, frame, count):
-    _, img = cache.frame(path, frame, count)
-    return nxmx.histogram(img)
+    return cache.histogram(path, frame, count)
 
 
 def spots(path, frame, count):
@@ -83,7 +83,7 @@ def ping(*_routing):
     return os.getpid()
 
 
-FUNCTIONS = {f.__name__: f for f in (meta, tile, roi, histogram, spots, data_file_range, ping)}
+FUNCTIONS = {f.__name__: f for f in (meta, image, warm, roi, histogram, spots, data_file_range, ping)}
 
 
 def _read_exact(stream, n):

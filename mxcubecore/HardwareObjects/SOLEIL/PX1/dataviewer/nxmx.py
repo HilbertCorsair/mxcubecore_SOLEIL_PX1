@@ -8,9 +8,12 @@ are recognised by comparing with ``meta.saturation``.
 from __future__ import annotations
 
 import os
+import struct
+import tempfile
 import threading
-import warnings
+import zlib
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")  # must be set before h5py loads
@@ -123,48 +126,84 @@ class EigerDataset:
         with self._lock:
             return self._file[f"/entry/data/{self._containers[c]}"][offset]
 
-    def frame(self, frame: int, count: int = 1) -> np.ndarray:
-        """float32 counts of ``count`` frames summed from ``frame``; masked pixels NaN."""
-        count = max(1, min(count, self.meta.nframes - frame + 1))
+    def frames(self, first: int, count: int):
+        """Clamp ``count`` to the dataset and check the frames exist; the frame numbers."""
+        count = max(1, min(count, self.meta.nframes - first + 1))
+        self._check(first)
+        self._check(first + count - 1)
+        return range(first, first + count)
+
+    def counts(self, frame: int, count: int = 1, parts=None) -> np.ndarray:
+        """Integer sum of ``count`` frames from ``frame``, clipped to the overload level.
+
+        ``parts(path, frames, dtype, shape)`` yields partial sums of the frames (a
+        parallel decoder); by default each frame read here is a part. Masked
+        pixels are not set apart.
+        """
+        frames = self.frames(frame, count)
+        dtype = np.dtype(self.meta.dtype)
+        if dtype.kind == "f":
+            acc = np.dtype(np.float64)
+        else:  # 16-bit counts fit a uint32 sum of up to 65537 frames
+            acc = np.dtype(np.uint32 if dtype.itemsize <= 2 and len(frames) <= 65537 else np.uint64)
+        if parts is None:
+            partial = map(self.raw, frames)
+        else:
+            partial = parts(self.path, frames, acc, (self.meta.ny, self.meta.nx))
         total = None
-        for k in range(frame, frame + count):
-            img = self.raw(k).astype(np.float32)
-            total = img if total is None else total + img
-        sat = self.meta.saturation * count
-        np.minimum(total, sat, out=total)
-        total[self.mask] = np.nan
+        for img in partial:
+            if total is None:
+                total = img.astype(acc)
+            else:
+                np.add(total, img, out=total, casting="unsafe")
+        # leave the top uint32 value free: it marks masked pixels in packed images
+        np.clip(total, 0, min(self.meta.saturation * len(frames), PACKED_MASKED - 1), out=total)
         return total
 
-
-def bin_frame(img: np.ndarray, factor: int, mode: str = "max") -> np.ndarray:
-    """Downsample by an integer factor. ``max`` keeps single-pixel spots visible."""
-    if factor <= 1:
-        return img
-    ny, nx = img.shape
-    ny2, nx2 = ny // factor * factor, nx // factor * factor
-    blocks = img[:ny2, :nx2].reshape(ny2 // factor, factor, nx2 // factor, factor)
-    with warnings.catch_warnings():  # all-NaN blocks (module gaps) are expected
-        warnings.simplefilter("ignore", RuntimeWarning)
-        if mode == "mean":
-            out = np.nanmean(blocks, axis=(1, 3))
-        else:
-            out = np.nanmax(blocks, axis=(1, 3))
-    return out.astype(np.float32)
+    def frame(self, frame: int, count: int = 1) -> np.ndarray:
+        """float32 counts of ``count`` frames summed from ``frame``; masked pixels NaN."""
+        return as_float(self.counts(frame, count), self.mask)
 
 
-def bin_padded(img: np.ndarray, factor: int) -> np.ndarray:
-    """Max-bin by ``factor`` into ceil(n / factor) cells (edges padded with NaN).
+PACKED_MASKED = 0xFFFFFFFF  # value of a masked pixel in a packed image
 
-    For power-of-two factors these are exactly the layer sizes of h5web's tiled
-    heatmap (each layer is the previous one halved, rounding up).
+
+def as_float(counts: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    img = counts.astype(np.float32)
+    img[mask] = np.nan
+    return img
+
+
+def pack(counts: np.ndarray, mask: np.ndarray, pieces: int = 8) -> bytes:
+    """The whole image for the browser, as a gzip stream (HTTP Content-Encoding).
+
+    Pixels are uint32 little-endian with masked pixels 0xFFFFFFFF, stored by
+    byte significance: all lowest bytes first, then the next ones... The high
+    bytes are almost all zero and compress to nothing: a 16M sum of 10 frames
+    is ~7 MB instead of 73 MB as float32. The planes are cut into pieces that
+    threads regroup and deflate in parallel; the pieces are flushed to byte
+    boundaries so that their deflate streams join into one (as pigz does).
     """
-    if factor <= 1:
-        return img
-    ny, nx = img.shape
-    py, px = -ny % factor, -nx % factor
-    if py or px:
-        img = np.pad(img, ((0, py), (0, px)), constant_values=np.nan)
-    return bin_frame(img, factor, "max")
+    u = counts.astype("<u4").ravel()
+    np.putmask(u, mask.ravel(), PACKED_MASKED)
+    spans = [(u.size * j // pieces, u.size * (j + 1) // pieces) for j in range(pieces)]
+    jobs = [(plane, a, b) for plane in range(4) for a, b in spans]
+
+    def deflate(job):
+        plane, a, b = job
+        data = (u[a:b] >> (8 * plane)).astype(np.uint8).tobytes()
+        z = zlib.compressobj(1, zlib.DEFLATED, -15)  # raw deflate, joined below
+        last = job is jobs[-1]
+        return data, z.compress(data) + z.flush(zlib.Z_FINISH if last else zlib.Z_FULL_FLUSH)
+
+    with ThreadPoolExecutor(min(pieces, os.cpu_count() or 1)) as threads:
+        done = list(threads.map(deflate, jobs))
+    crc = 0
+    for data, _ in done:
+        crc = zlib.crc32(data, crc)
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"  # gzip, deflate, no name or time
+    trailer = struct.pack("<II", crc, (u.size * 4) & 0xFFFFFFFF)
+    return b"".join([header] + [z for _, z in done] + [trailer])
 
 
 def roi(img: np.ndarray, x: int, y: int, w: int, h: int) -> np.ndarray:
@@ -177,39 +216,131 @@ def roi(img: np.ndarray, x: int, y: int, w: int, h: int) -> np.ndarray:
     return np.ascontiguousarray(img[y0:y1, x0:x1]), (x0, y0)
 
 
-def histogram(img: np.ndarray, bins: int = 128) -> dict:
-    """Log-spaced histogram of valid, non-zero pixels plus percentile limits."""
-    v = img[np.isfinite(img)]
-    v = v[v > 0]
-    if v.size == 0:
-        return {"edges": [], "counts": [], "p": {}}
-    lo, hi = float(v.min()), float(v.max())
-    edges = np.geomspace(max(lo, 1.0), max(hi, 2.0), bins + 1)
-    counts, _ = np.histogram(v, edges)
-    pct = np.percentile(v, [50, 90, 99, 99.9])
+def histogram(counts: np.ndarray, mask: np.ndarray, bins: int = 128) -> dict:
+    """Log-spaced histogram of valid, non-zero pixels plus percentile limits.
+
+    Sums of detector counts are integers: one bincount gives both the histogram
+    and exact percentiles (as numpy's, linear) in a fraction of the time a
+    percentile pass over 18 M floats takes.
+    """
+    if counts.dtype.kind == "f" or counts.max() > 1e8:
+        v = counts[~mask]
+        v = v[v > 0]
+        if v.size == 0:
+            return {"edges": [], "counts": [], "p": {}}
+        lo, hi = float(v.min()), float(v.max())
+        edges = np.geomspace(max(lo, 1.0), max(hi, 2.0), bins + 1)
+        tally, _ = np.histogram(v, edges)
+        pct = np.percentile(v, [50, 90, 99, 99.9])
+    else:
+        per_value = np.bincount(np.where(mask, 0, counts).ravel().astype(np.int64, copy=False))
+        per_value[0] = 0  # zero and masked pixels are left out
+        seen = np.flatnonzero(per_value)
+        if seen.size == 0:
+            return {"edges": [], "counts": [], "p": {}}
+        lo, hi = float(seen[0]), float(seen[-1])
+        edges = np.geomspace(max(lo, 1.0), max(hi, 2.0), bins + 1)
+        tally, _ = np.histogram(np.arange(per_value.size), edges, weights=per_value)
+        tally = tally.astype(np.int64)
+        below = np.cumsum(per_value) - 1  # sorted position of the last pixel <= k
+        rank = np.array([50, 90, 99, 99.9]) / 100 * (below[-1])
+        lower = np.searchsorted(below, np.floor(rank))
+        upper = np.searchsorted(below, np.ceil(rank))
+        pct = lower + (upper - lower) * (rank - np.floor(rank))
     return {
         "edges": edges.tolist(),
-        "counts": counts.tolist(),
+        "counts": tally.tolist(),
         "p": {"p50": float(pct[0]), "p90": float(pct[1]), "p99": float(pct[2]), "p999": float(pct[3])},
         "max": hi,
     }
 
 
+# ---- parallel decoding -----------------------------------------------------
+# h5py decompresses one frame at a time under the GIL, so the frames of a sum
+# are decoded and summed by a few child processes, each with its own open masters.
+
+_child_cache = None
+
+
+def _watch_parent(parent: int) -> None:
+    import time
+
+    while os.getppid() == parent:
+        time.sleep(2)
+    os._exit(0)  # the worker was killed: do not linger
+
+
+def _child_init(parent: int) -> None:
+    global _child_cache
+    _child_cache = DatasetCache(max_datasets=4)
+    threading.Thread(target=_watch_parent, args=(parent,), daemon=True).start()
+
+
+def _child_sum(path: str, frames: list, out: str, slot: int, dtype: str, shape: tuple) -> None:
+    """Sum ``frames`` into slot ``slot`` of the shared array in file ``out``."""
+    size = int(np.prod(shape))
+    dest = np.memmap(out, dtype, "r+", offset=slot * size * np.dtype(dtype).itemsize, shape=shape)
+    ds = _child_cache.dataset(path)
+    for i, k in enumerate(frames):
+        try:
+            raw = ds.raw(k)
+        except (IndexError, KeyError):  # data file newer than the master this child opened
+            ds = _child_cache.dataset(path, reopen=True)
+            raw = ds.raw(k)
+        if i == 0:
+            dest[...] = raw
+        else:
+            np.add(dest, raw, out=dest, casting="unsafe")
+    dest.flush()
+    del dest
+
+
 class DatasetCache:
-    """Keep a few masters open and decoded frames / zoom layers within a memory budget.
+    """Keep a few masters open and decoded frames / packed images within a memory budget.
 
     Entries are keyed by the master's mtime, so a rewritten master is reopened.
     During a collection the master can gain data files without the mtime showing
     it yet (NFS attribute caching), so a frame the open master does not know is
     retried once on a freshly read master.
     An EIGER 16M frame is ~73 MB as float32, so the budget is in bytes, not frames.
+    With ``decode_processes`` > 1, the frames of a sum are decoded in that many
+    child processes, started on first use.
     """
 
-    def __init__(self, max_datasets: int = 8, max_bytes: int = 600 * 2**20):
+    def __init__(self, max_datasets: int = 8, max_bytes: int = 600 * 2**20, decode_processes: int = 0):
         self._datasets: OrderedDict[str, tuple[float, EigerDataset]] = OrderedDict()
         self._frames: OrderedDict[tuple, np.ndarray] = OrderedDict()
         self._max_d, self._max_bytes = max_datasets, max_bytes
         self._lock = threading.Lock()
+        self._processes = decode_processes
+        self._executor = None
+        self._hists: OrderedDict[tuple, dict] = OrderedDict()  # small: kept for many more sums
+
+    def _partial_sums(self, path, frames, dtype, shape):
+        """The frames split between the child processes, each summing its share
+        into a slot of an array in shared memory (no frame crosses a pipe)."""
+        if self._executor is None:
+            import multiprocessing
+
+            self._executor = ProcessPoolExecutor(
+                self._processes,
+                mp_context=multiprocessing.get_context("spawn"),  # no fork of open HDF5 files
+                initializer=_child_init,
+                initargs=(os.getpid(),),
+            )
+        shares = [list(c) for c in np.array_split(np.asarray(frames), min(self._processes, len(frames)))]
+        fd, out = tempfile.mkstemp(".dataviewer", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        os.close(fd)
+        try:
+            slots = np.memmap(out, dtype, "w+", shape=(len(shares), *shape))
+            list(self._executor.map(
+                _child_sum, [path] * len(shares), [[int(k) for k in c] for c in shares],
+                [out] * len(shares), range(len(shares)), [dtype.str] * len(shares), [shape] * len(shares),
+            ))
+            yield from slots
+            del slots
+        finally:
+            os.unlink(out)
 
     def _store(self, key: tuple, img: np.ndarray) -> None:
         with self._lock:
@@ -218,6 +349,13 @@ class DatasetCache:
             while total > self._max_bytes and len(self._frames) > 1:
                 _, old = self._frames.popitem(last=False)
                 total -= old.nbytes
+
+    def _cached(self, key: tuple):
+        with self._lock:
+            img = self._frames.get(key)
+            if img is not None:
+                self._frames.move_to_end(key)
+            return img
 
     def dataset(self, path: str, reopen: bool = False) -> EigerDataset:
         mtime = os.path.getmtime(path)
@@ -237,32 +375,50 @@ class DatasetCache:
             old[1].close()
         return ds
 
-    def layer(self, path: str, frame: int, count: int, factor: int) -> np.ndarray:
-        """Frame binned for one zoom level, cached like the frames themselves."""
-        if factor <= 1:
-            return self.frame(path, frame, count)[1]
-        key = (path, os.path.getmtime(path), frame, count, "layer", factor)
-        with self._lock:
-            img = self._frames.get(key)
-            if img is not None:
-                self._frames.move_to_end(key)
-                return img
-        img = bin_padded(self.frame(path, frame, count)[1], factor)
+    def _build(self, path: str, frame: int, count: int):
+        """Decode a sum once and cache its float32 image, packed form and histogram."""
+        ds = self.dataset(path)
+        parts = self._partial_sums if self._processes > 1 and count > 1 else None
+        try:
+            counts = ds.counts(frame, count, parts)
+        except (IndexError, KeyError):  # beyond the master as opened, or link not resolvable
+            ds = self.dataset(path, reopen=True)
+            counts = ds.counts(frame, count, parts)
+        key = (path, os.path.getmtime(path), frame, count)
+        with ThreadPoolExecutor(1) as aside:  # numpy lets it run beside the packing
+            hist = aside.submit(histogram, counts, ds.mask)
+            packed = np.frombuffer(pack(counts, ds.mask), np.uint8)
+            img = as_float(counts, ds.mask)
+            hist = hist.result()
+        self._store(key + ("packed",), packed)
         self._store(key, img)
-        return img
+        with self._lock:
+            self._hists[key] = hist
+            while len(self._hists) > 256:
+                self._hists.popitem(last=False)
+        return ds, img, packed, hist
 
     def frame(self, path: str, frame: int, count: int = 1) -> tuple[EigerDataset, np.ndarray]:
         ds = self.dataset(path)
         key = (path, os.path.getmtime(path), frame, count)
-        with self._lock:
-            img = self._frames.get(key)
-            if img is not None:
-                self._frames.move_to_end(key)
-                return ds, img
-        try:
-            img = ds.frame(frame, count)
-        except (IndexError, KeyError):  # beyond the master as opened, or link not resolvable
-            ds = self.dataset(path, reopen=True)
-            img = ds.frame(frame, count)
-        self._store(key, img)
+        img = self._cached(key)
+        if img is None:
+            ds, img, _, _ = self._build(path, frame, count)
         return ds, img
+
+    def packed(self, path: str, frame: int, count: int = 1) -> tuple[EigerDataset, bytes]:
+        """The sum as :func:`pack` encodes it, for the browser."""
+        ds = self.dataset(path)
+        key = (path, os.path.getmtime(path), frame, count, "packed")
+        data = self._cached(key)
+        if data is None:
+            ds, _, data, _ = self._build(path, frame, count)
+        return ds, data.tobytes()
+
+    def histogram(self, path: str, frame: int, count: int = 1) -> dict:
+        key = (path, os.path.getmtime(path), frame, count)
+        with self._lock:
+            hist = self._hists.get(key)
+        if hist is None:
+            hist = self._build(path, frame, count)[3]
+        return hist

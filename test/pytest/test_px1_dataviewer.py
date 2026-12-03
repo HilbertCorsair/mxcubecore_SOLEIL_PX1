@@ -1,4 +1,6 @@
-"""PX1 data viewer: EIGER reader, tile layers, worker pool and live feed."""
+"""PX1 data viewer: EIGER reader, packed images, worker pool and live feed."""
+import gzip
+
 import json
 import os
 
@@ -42,11 +44,24 @@ def test_meta_and_frames_across_containers(master):
         ds.frame(7)
 
 
-def test_padded_layers_match_h5web_sizes():
-    img = np.arange(180 * 200, dtype=np.float32).reshape(180, 200)
-    # h5web halves each layer rounding up: 200x180 -> 100x90 -> 50x45 -> 25x23
-    assert nxmx.bin_padded(img, 8).shape == (23, 25)
-    assert nxmx.bin_padded(img, 2)[10, 10] == img[20:22, 20:22].max()
+def unpack(data, shape):
+    """What the browser does with a packed image (api.js)."""
+    planes = np.frombuffer(gzip.decompress(data), np.uint8).reshape(4, -1)
+    u = planes.T.copy().view("<u4").reshape(shape)
+    return np.where(u == nxmx.PACKED_MASKED, np.nan, u.astype(np.float32))
+
+
+def test_parallel_sum_equals_serial_sum(master):
+    serial = nxmx.EigerDataset(master).frame(2, 4)
+    cache = nxmx.DatasetCache(decode_processes=2)
+    _, parallel = cache.frame(master, 2, 4)
+    cache._executor.shutdown()
+    assert np.array_equal(parallel, serial, equal_nan=True)
+    # the sum is the plain sum of the stored frames, masked pixels apart
+    ds = nxmx.EigerDataset(master)
+    plain = sum(ds.raw(k).astype(np.float64) for k in range(2, 6))
+    keep = ~ds.mask
+    assert np.array_equal(serial[keep], np.minimum(plain, ds.meta.saturation * 4)[keep])
 
 
 def test_cache_stays_within_budget(master):
@@ -59,8 +74,11 @@ def test_cache_stays_within_budget(master):
 def test_pool_round_trip(pool, master):
     meta = pool.call("meta", master)
     assert meta["nframes"] == 6 and meta["nx"] == 200
-    t = pool.call("tile", master, 1, 1, 8, 0, 0, 256, 256)
-    assert t["shape"] == (23, 25) and t["factor"] == 8
+    assert pool.call("warm", master, 1, 3) is None
+    im = pool.call("image", master, 1, 3)
+    assert im["shape"] == (180, 200)
+    expected = nxmx.EigerDataset(master).frame(1, 3)
+    assert np.array_equal(unpack(im["data"], im["shape"]), expected, equal_nan=True)
     r = pool.call("roi", master, 3, 1, 10, 20, 30, 40)
     expected = nxmx.EigerDataset(master).frame(3)[20:60, 10:40]
     got = np.frombuffer(r["data"], "<f4").reshape(r["shape"])
@@ -147,3 +165,14 @@ def test_master_reread_when_a_frame_is_new(tmp_path):
 
     ds, img = cache.frame(master, 5)
     assert ds.meta.nframes == 6 and img.shape == (180, 200)
+
+
+def test_histogram_from_counts_matches_numpy(master):
+    ds = nxmx.EigerDataset(master)
+    counts = ds.counts(1, 3)
+    hist = nxmx.histogram(counts, ds.mask)
+    v = ds.frame(1, 3)
+    v = v[np.isfinite(v) & (v > 0)]
+    assert list(hist["p"].values()) == np.percentile(v, [50, 90, 99, 99.9]).tolist()
+    assert hist["counts"] == np.histogram(v, np.array(hist["edges"]))[0].tolist()
+    assert hist["max"] == v.max()

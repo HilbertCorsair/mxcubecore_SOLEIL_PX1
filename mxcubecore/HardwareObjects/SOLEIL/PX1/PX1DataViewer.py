@@ -10,6 +10,7 @@ Example xml::
     <object class="SOLEIL.PX1.PX1DataViewer">
       <data_roots>/data1-1/proxima1-soleil</data_roots>  <!-- comma separated -->
       <workers>3</workers>
+      <decode_processes>3</decode_processes>  <!-- per worker, to decode a sum -->
       <redis_host>195.221.8.84</redis_host>
       <redis_channel>dectris-frames</redis_channel>
       <live>True</live>
@@ -20,6 +21,7 @@ import logging
 import os
 
 import gevent
+import gevent.event
 
 from mxcubecore.BaseHardwareObjects import HardwareObject
 from mxcubecore.HardwareObjects.SOLEIL.PX1.dataviewer.pool import WorkerPool
@@ -29,6 +31,8 @@ log = logging.getLogger("HWR")
 # seconds to let the detector finish writing a data file before reading it
 # (the beamline adxv script waits the same)
 FILE_SETTLE_TIME = 1.0
+# frames summed by the Data tab unless the user picks another sum
+LIVE_SUM = 10
 
 
 class PX1DataViewer(HardwareObject):
@@ -38,17 +42,25 @@ class PX1DataViewer(HardwareObject):
         self.data_roots = []
         self.last_live = None
         self._listener = None
+        # newest live sum to prepare; announcements that arrive while one is
+        # prepared replace it, so a burst never queues work for stale frames
+        self._to_warm = None
+        self._warm_wanted = gevent.event.Event()
 
     def init(self):
         super().init()
         roots = self.get_property("data_roots", "") or ""
         self.data_roots = [os.path.realpath(r.strip()) for r in str(roots).split(",") if r.strip()]
-        self.pool = WorkerPool(size=self.get_property("workers", 2))
+        self.pool = WorkerPool(
+            size=self.get_property("workers", 2),
+            decode_processes=self.get_property("decode_processes", 3),
+        )
         host = self.get_property("redis_host")
         if host and self.get_property("live", True):
             self._listener = gevent.spawn(
                 self._listen, host, self.get_property("redis_channel", "dectris-frames")
             )
+            gevent.spawn(self._warm_latest)
 
     # ---- frames ----------------------------------------------------------
 
@@ -61,7 +73,7 @@ class PX1DataViewer(HardwareObject):
         return real
 
     def call(self, name, *args):
-        """Run a worker function (meta, tile, roi, histogram, spots, data_file_range)."""
+        """Run a worker function (meta, image, warm, roi, histogram, spots, data_file_range)."""
         return self.pool.call(name, *args)
 
     def datasets(self, directory, depth=3):
@@ -118,5 +130,18 @@ class PX1DataViewer(HardwareObject):
         except Exception as ex:  # noqa: BLE001  a bad message must not stop the feed
             log.debug("PX1DataViewer: ignored live message %r (%s)", raw, ex)
             return
+        # the sum the browser will ask for when it follows: ready before it asks
+        self._to_warm = (master, max(first, last - LIVE_SUM + 1))
+        self._warm_wanted.set()
         self.last_live = {"master": master, "data_file": data_file, "first": first, "last": last}
         self.emit("liveFrame", self.last_live)
+
+    def _warm_latest(self):
+        while True:
+            self._warm_wanted.wait()
+            self._warm_wanted.clear()
+            master, frame = self._to_warm
+            try:
+                self.call("warm", master, frame, LIVE_SUM)
+            except Exception as ex:  # noqa: BLE001  only a head start
+                log.debug("PX1DataViewer: could not prepare %s #%d (%s)", master, frame, ex)

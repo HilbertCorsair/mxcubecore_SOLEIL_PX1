@@ -3,6 +3,8 @@
   <data_roots>/data1-1/proxima1-soleil</data_roots>
   <!-- frame decoding processes (an EIGER 16M frame is ~0.3 s each) -->
   <workers>3</workers>
+  <!-- processes per worker that decode the frames of a sum in parallel -->
+  <decode_processes>3</decode_processes>
   <!-- the detector announces every new data file here (same feed as the adxv script) -->
   <redis_host>195.221.8.84</redis_host>
   <redis_channel>dectris-frames</redis_channel>
