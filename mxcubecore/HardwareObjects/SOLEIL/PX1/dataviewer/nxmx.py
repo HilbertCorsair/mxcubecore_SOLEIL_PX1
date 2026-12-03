@@ -199,6 +199,9 @@ class DatasetCache:
     """Keep a few masters open and decoded frames / zoom layers within a memory budget.
 
     Entries are keyed by the master's mtime, so a rewritten master is reopened.
+    During a collection the master can gain data files without the mtime showing
+    it yet (NFS attribute caching), so a frame the open master does not know is
+    retried once on a freshly read master.
     An EIGER 16M frame is ~73 MB as float32, so the budget is in bytes, not frames.
     """
 
@@ -216,11 +219,11 @@ class DatasetCache:
                 _, old = self._frames.popitem(last=False)
                 total -= old.nbytes
 
-    def dataset(self, path: str) -> EigerDataset:
+    def dataset(self, path: str, reopen: bool = False) -> EigerDataset:
         mtime = os.path.getmtime(path)
         with self._lock:
             hit = self._datasets.get(path)
-            if hit and hit[0] == mtime:
+            if hit and hit[0] == mtime and not reopen:
                 self._datasets.move_to_end(path)
                 return hit[1]
         ds = EigerDataset(path)
@@ -256,6 +259,10 @@ class DatasetCache:
             if img is not None:
                 self._frames.move_to_end(key)
                 return ds, img
-        img = ds.frame(frame, count)
+        try:
+            img = ds.frame(frame, count)
+        except (IndexError, KeyError):  # beyond the master as opened, or link not resolvable
+            ds = self.dataset(path, reopen=True)
+            img = ds.frame(frame, count)
         self._store(key, img)
         return ds, img

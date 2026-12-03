@@ -1,5 +1,6 @@
 """PX1 data viewer: EIGER reader, tile layers, worker pool and live feed."""
 import json
+import os
 
 import gevent
 import numpy as np
@@ -122,3 +123,27 @@ def test_resolve_and_listing(master, tmp_path):
         ho.resolve(root + "_other/x_master.h5")
     assert ho.resolve(str(tmp_path / "a_master.h5"), extra_roots=[str(tmp_path)])
     assert [d["name"] for d in ho.datasets(root)] == ["synth_1"]
+
+
+def test_master_reread_when_a_frame_is_new(tmp_path):
+    """A live master that gains a data file is re-read even if its mtime looks unchanged."""
+    import shutil
+
+    master = synth.make_dataset(str(tmp_path), nx=200, ny=180, nframes=6, per_container=4, nspots=3)
+    complete = str(tmp_path / "complete_master.h5")
+    shutil.copy(master, complete)
+    stat = os.stat(master)
+    with h5py.File(master, "r+") as f:  # as during the collection: first data file only
+        f["/entry/instrument/detector/detectorSpecific/nimages"][()] = 4
+        del f["/entry/data/data_000002"]
+    os.utime(master, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    cache = nxmx.DatasetCache()
+    assert cache.dataset(master).meta.nframes == 4
+
+    # the detector writes the second data file; the mtime has not caught up
+    os.replace(complete, master)
+    os.utime(master, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    ds, img = cache.frame(master, 5)
+    assert ds.meta.nframes == 6 and img.shape == (180, 200)
