@@ -1,0 +1,10 @@
+<object class="SOLEIL.PX1.PX1DataViewer">
+  <!-- directories the Data tab may read from (comma separated) -->
+  <data_roots>/data1-1/proxima1-soleil</data_roots>
+  <!-- frame decoding processes (an EIGER 16M frame is ~0.3 s each) -->
+  <workers>3</workers>
+  <!-- the detector announces every new data file here (same feed as the adxv script) -->
+  <redis_host>195.221.8.84</redis_host>
+  <redis_channel>dectris-frames</redis_channel>
+  <live>True</live>
+</object>

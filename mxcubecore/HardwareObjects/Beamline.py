@@ -760,6 +760,17 @@ class Beamline(ConfiguredObject):
 
     __content_roles.append("unattended_collect")
 
+    @property
+    def data_viewer(self):
+        """Collected-data viewer backend (frames for the web Data tab, live feed).
+
+        Returns:
+            Optional[HardwareObject]:
+        """
+        return self._objects.get("data_viewer")
+
+    __content_roles.append("data_viewer")
+
     # Analysis (combines processing and data analysis)
 
     @property
