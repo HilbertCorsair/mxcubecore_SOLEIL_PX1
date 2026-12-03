@@ -157,7 +157,11 @@ class EigerDataset:
             else:
                 np.add(total, img, out=total, casting="unsafe")
         # leave the top uint32 value free: it marks masked pixels in packed images
-        np.clip(total, 0, min(self.meta.saturation * len(frames), PACKED_MASKED - 1), out=total)
+        top = min(self.meta.saturation * len(frames), PACKED_MASKED - 1)
+        if acc.kind == "f":
+            np.clip(total, 0, top, out=total)
+        else:  # a whole-number limit: numpy 2 refuses to clip integers to a float
+            np.minimum(total, acc.type(int(top)), out=total)
         return total
 
     def frame(self, frame: int, count: int = 1) -> np.ndarray:
