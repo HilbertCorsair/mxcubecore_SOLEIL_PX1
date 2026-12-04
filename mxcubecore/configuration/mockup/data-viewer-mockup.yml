@@ -1,0 +1,10 @@
+%YAML 1.2
+---
+# Collected-data viewer, see mxcubecore/HardwareObjects/DataViewer.py
+class: mxcubecore.HardwareObjects.DataViewer.DataViewer
+configuration:
+  data_roots:
+    - /tmp
+  workers: 1
+  decode_processes: 0
+  follow_collect: false

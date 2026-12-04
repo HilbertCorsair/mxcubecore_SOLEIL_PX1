@@ -271,6 +271,10 @@ class Beamline(HardwareObject):
     def data_publisher(self) -> HardwareObject | None:
         return self.get_object_by_role("data_publisher")
 
+    @property
+    def data_viewer(self) -> HardwareObject | None:
+        return self.get_object_by_role("data_viewer")
+
     def _init(self) -> None:
         """Object initialisation - executed *before* loading contents"""
 

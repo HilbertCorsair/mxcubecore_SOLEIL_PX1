@@ -45,6 +45,7 @@ objects:
   # Analysis:
   - procedure: procedure-mockup.yml
   - centring_bot: murko.yml
+  - data_viewer: data-viewer-mockup.yml
   # IPC:
   - ipc_gateway: ipc-gateway-mockup.yml
 

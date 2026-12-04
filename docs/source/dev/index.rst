@@ -25,6 +25,7 @@ Developer documentation
     yaml_conf_migration
     user-based-login-details
     hwobj-signals
+    data_viewer
     lims-integration
 
 ..  # EOF
