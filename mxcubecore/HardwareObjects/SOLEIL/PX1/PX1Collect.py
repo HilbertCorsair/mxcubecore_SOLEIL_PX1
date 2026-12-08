@@ -264,22 +264,13 @@ class PX1Collect(AbstractCollect):
             return self._data_collection_hook()
 
     def _wait_devices_settled(self, timeout=60):
-        """What the fixed 10 s after prepare_devices_for_collection waited for.
-
-        The collect phase change, the goniometer and the detector distance,
-        each waited on until it has actually finished. The distance is polled
-        on its Tango state: PX1DetectorDistance never sets the ready event
-        that wait_ready() waits on, so that always ran out its full timeout.
+        """What the fixed 10 s after prepare_devices_for_collection waited for:
+        the collect phase change and the goniometer, each waited on until it
+        has actually finished. The detector distance is waited for where it is
+        moved, in do_set_resolution.
         """
         self.px1env_hwobj.wait_ready(timeout)
         self.diffractometer_hwobj.wait_device_ready(timeout)
-        try:
-            distance = self.resolution_hwobj._hwr_detector.distance
-            wait_until(lambda: not distance.is_moving(), timeout, what="detector distance")
-        except Exception:
-            logging.getLogger("HWR").exception(
-                "PX1Collect: could not wait for the detector distance"
-            )
 
     def _data_collection_hook(self):
         collection_type = self.current_dc_parameters['experiment_type']
@@ -1325,7 +1316,9 @@ class PX1Collect(AbstractCollect):
         logging.getLogger("HWR").info(" Preparing diffractometer DONE" )
 
         self.energy_hwobj.wait_energy_ready()
-        self.do_set_resolution()
+        if not self.do_set_resolution():
+            logging.getLogger("user_level_log").warning("Detector did not reach the requested resolution. Aborted")
+            return False
 
         logging.getLogger("HWR").info(" All  devices ready for collection  " )
         return True
@@ -1555,19 +1548,23 @@ class PX1Collect(AbstractCollect):
         # delay move resolution after preparing diff phase
         self.resolution_target = value
 
-    def do_set_resolution(self):
-        # The detdist Tango device turns the resolution into a distance with
-        # the detector it is set up for, the same conversion as the resolution
-        # the UI shows. AbstractResolution.resolution_to_distance used the
-        # MXCuBE detector object's geometry (the old Pilatus), which put the
-        # EIGER too far: 1.5 A asked, about 2.6 A at the edge.
-        value = self.resolution_target
-        if not value:
-            return
-        logging.getLogger("HWR").info(
-            "PX1Collect: moving to the requested resolution %s A", value
+    def do_set_resolution(self, timeout=180):
+        """Move the detector to the requested resolution; True once it is there.
+
+        The Tango state turns MOVING only a while after the write: wait to see
+        the move start (none within 1.5 s: already there), then for its end.
+        """
+        distance = self.resolution_hwobj._hwr_detector.distance
+        resolution = self.resolution_hwobj.resolution_chan
+        self.resolution_hwobj.move_resolution(self.resolution_target)
+        wait_until(distance.is_moving, 1.5, period=0.05, what="the detector to start moving")
+        return wait_until(
+            lambda: not distance.is_moving()
+            and abs(resolution.get_value() - self.resolution_target) < 0.01,
+            timeout,
+            period=0.2,
+            what="the detector at the requested resolution",
         )
-        self.resolution_hwobj.move_resolution(value)
 
     # Check if in use in other classes ? -method might be depricated
     def move_detector(self,value):
