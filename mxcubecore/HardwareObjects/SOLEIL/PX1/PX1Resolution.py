@@ -172,7 +172,9 @@ class PX1Resolution(AbstractResolution):
         self.minimum_resolution_changed()
         self.minimum_resolution_changed()
 
-    move = move_resolution
+    # The detdist device converts with the detector it is set up for; the
+    # abstract _set_value used the MXCuBE detector object's geometry
+    move = _set_value = move_resolution
 
 def test_hwo(hwo):
     print("Distance [limits]", hwo.get_distance(), hwo.get_distance_limits())

@@ -114,6 +114,7 @@ class PX1Collect(AbstractCollect):
         self.machine_info_hwobj = None
         self.energy_hwobj = None
         self.resolution_hwobj = None
+        self.resolution_target = None
         self.transmission_hwobj = None
         self.detector_hwobj = None
         self.beam_info_hwobj = None
@@ -1346,7 +1347,13 @@ class PX1Collect(AbstractCollect):
         ax, ay, bx, by = self.get_beam_configuration()
         dist   = self.resolution_hwobj._hwr_detector.distance.get_value()
         wavlen = self.energy_hwobj.get_wavelength()
-        logging.getLogger("HWR").info("PX1Collect: prepare_headers. det distance is %s" % dist)
+        logging.getLogger("HWR").info(
+            "PX1Collect: prepare_headers. det distance is %s, resolution %s A"
+            " (requested %s A)",
+            dist,
+            self.resolution_hwobj.resolution_chan.get_value(),
+            self.resolution_target,
+        )
         start_angle = osc_seq['start']
         nb_images = osc_seq['number_of_images']
         collection_type = self.current_dc_parameters['experiment_type']
@@ -1549,9 +1556,18 @@ class PX1Collect(AbstractCollect):
         self.resolution_target = value
 
     def do_set_resolution(self):
+        # The detdist Tango device turns the resolution into a distance with
+        # the detector it is set up for, the same conversion as the resolution
+        # the UI shows. AbstractResolution.resolution_to_distance used the
+        # MXCuBE detector object's geometry (the old Pilatus), which put the
+        # EIGER too far: 1.5 A asked, about 2.6 A at the edge.
         value = self.resolution_target
-        distance = self.resolution_hwobj.resolution_to_distance(value)
-        self.resolution_hwobj.move_distance(distance)
+        if not value:
+            return
+        logging.getLogger("HWR").info(
+            "PX1Collect: moving to the requested resolution %s A", value
+        )
+        self.resolution_hwobj.move_resolution(value)
 
     # Check if in use in other classes ? -method might be depricated
     def move_detector(self,value):
@@ -1600,7 +1616,7 @@ class PX1Collect(AbstractCollect):
             Called to save resolution in lims
         """
         if self.resolution_hwobj is not None:
-            return self.resolution_hwobj._hwr_detector.distance.get_value()
+            return self.resolution_hwobj.get_value()
 
     def get_transmission(self):
         """
