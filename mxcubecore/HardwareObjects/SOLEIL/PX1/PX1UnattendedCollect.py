@@ -45,7 +45,16 @@ class PX1UnattendedCollect(AbstractUnattendedCollect):
         return self.xray_centring.run_optical_centring(f"zoom{zoom}")
 
     def grid_scan(self, context):
-        self.xray_centring.begin_centring_session(self._prefix())
+        # An X-ray centring scans the grid the user drew, an unattended
+        # collect the grid it builds
+        grid = None
+        if context.get("shape"):
+            grid = HWR.beamline.sample_view.get_shape(context["shape"])
+            if grid is None:
+                raise RuntimeError("grid %s not found" % context["shape"])
+        self.xray_centring.begin_centring_session(
+            context.get("prefix") or self._prefix(), grid=grid
+        )
         context["found_spots"] = self.xray_centring.run_grid_scan()
         return context["found_spots"]
 
@@ -56,6 +65,10 @@ class PX1UnattendedCollect(AbstractUnattendedCollect):
         self.xray_centring.finalize_centring()
         # A copy, get_positions() returns the dictionary it keeps up to date
         context["centred_position"] = dict(HWR.beamline.diffractometer.get_positions())
+        if context.get("shape"):
+            # X-ray centring: back to the camera, with its light, to show the
+            # centred sample; an unattended collect goes on to collect
+            self.xray_centring.go_to_sampleview()
         return True
 
     def unmount(self, context, unload=True):

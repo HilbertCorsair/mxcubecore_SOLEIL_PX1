@@ -389,6 +389,10 @@ class PX1XrayCentring(AbstractXrayCentring):
             # scan moves it, faded rather than hidden while omega turns
             grid.pinned = True
             grid.selected = False
+            # Scanned at the omega it was drawn at, which prepare() reads
+            omega = grid.get_centred_position().as_dict().get("phi")
+            if omega is not None:
+                self.omega_mot.sync_move(omega)
         self.flag_is_centring = True
 
         # ---- prepare report + snapshots (setup half of do_xcentring) ----
