@@ -57,6 +57,7 @@ _objects:
   - workflow: ednaparams.xml
   - xray_centring: px1-xray-centring.xml
   - unattended_collect: px1-unattended-collect.xml
+  - data_viewer: px1-data-viewer.xml
   # - centring: centring.xml
   # Analysis:
   # - offline_processing: auto-processing.xml
