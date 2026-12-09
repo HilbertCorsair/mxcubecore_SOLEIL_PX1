@@ -47,8 +47,8 @@ def _add(beamline, parent, parent_entry, model):
     return entry
 
 
-@pytest.fixture
-def group(beamline):
+def _group(beamline, tasks=qmo.UNATTENDED_TASKS, seed=None):
+    """A task group of <tasks> on a queued sample, the way mxcubeweb adds it."""
     beamline.unattended_collect.task_time = 0
     # The DataCollectionQueueEntry of this branch reads the session from LIMS
     beamline._objects["lims"] = SimpleNamespace(
@@ -64,9 +64,10 @@ def group(beamline):
     beamline.queue_manager.enqueue(sample_entry)
 
     group = qmo.UnattendedCollect()
+    group.seed = dict(seed or {})
     group_entry = _add(beamline, sample, sample_entry, group)
 
-    for label, method, kwargs, needs_spots in qmo.UNATTENDED_TASKS:
+    for label, method, kwargs, needs_spots in tasks:
         if method == qmo.UnattendedDataCollection.method:
             task = qmo.UnattendedDataCollection()
             task.get_path_template().base_prefix = "prefix"
@@ -74,7 +75,12 @@ def group(beamline):
             task = qmo.UnattendedTask(label, method, kwargs, needs_spots)
         _add(beamline, group, group_entry, task)
 
-    yield group
+    return group
+
+
+@pytest.fixture
+def group(beamline):
+    yield _group(beamline)
     beamline.queue_manager.clear()
 
 
@@ -171,8 +177,8 @@ class FakeXrayCentring:
         self.calls.append(("optical", zoom))
         return True
 
-    def begin_centring_session(self, prefix):
-        self.calls.append(("begin", prefix))
+    def begin_centring_session(self, prefix, grid=None):
+        self.calls.append(("begin", prefix) if grid is None else ("begin", prefix, grid))
 
     def run_grid_scan(self):
         self.calls.append(("grid",))
@@ -187,6 +193,9 @@ class FakeXrayCentring:
 
     def finalize_session(self, unload=True):
         self.calls.append(("end", unload))
+
+    def go_to_sampleview(self):
+        self.calls.append(("sample view",))
 
 
 @pytest.mark.parametrize("spots", [True, False])
@@ -215,3 +224,34 @@ def test_px1_adapter(beamline, group, spots):
         assert xray_centring.calls == [*start, ("grid",), ("end", True)]
         assert calls == []
         assert [e.status for e in entries[2:7]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
+
+
+@pytest.mark.parametrize("spots", [True, False])
+def test_px1_xray_centring(beamline, spots):
+    """X-ray centring on a drawn grid: the centring tasks, on that grid."""
+    xray_centring = FakeXrayCentring(spots)
+    beamline._objects["xray_centring"] = xray_centring
+    beamline._objects["unattended_collect"] = PX1UnattendedCollect(
+        "px1_unattended_collect"
+    )
+    beamline._objects["sample_view"] = SimpleNamespace(get_shape=lambda sid: f"<{sid}>")
+    group = _group(
+        beamline, qmo.XRAY_CENTRING_TASKS, seed={"shape": "G1", "prefix": "xc"}
+    )
+    assert group.get_display_name() == "Unattended collect"
+    entries = _run(beamline, group, [])
+    beamline.queue_manager.clear()
+
+    begin = [("begin", "xc", "<G1>"), ("grid",)]
+    if spots:
+        assert xray_centring.calls == [
+            *begin,
+            ("line", 0),
+            ("line", 1),
+            ("finalize",),
+            ("sample view",),
+        ]
+        assert all(e.status == QUEUE_ENTRY_STATUS.SUCCESS for e in entries)
+    else:
+        assert xray_centring.calls == begin
+        assert [e.status for e in entries] == [QUEUE_ENTRY_STATUS.SKIPPED] * 4

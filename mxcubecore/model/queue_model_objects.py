@@ -1260,22 +1260,33 @@ UNATTENDED_TASKS = (
     ("Unmount", "unmount", {}, False),
 )
 
+#: The X-ray centring on a grid drawn by the user: the centring tasks of the
+#: unattended collect, run on that grid (see UnattendedCollect.seed).
+XRAY_CENTRING_TASKS = UNATTENDED_TASKS[2:6]
+
 
 class UnattendedCollect(TaskGroup):
     """Task group of an unattended collect.
 
     One UnattendedTask per step and an UnattendedDataCollection, executed in
-    order. The tasks share their state through `context`.
+    order. The tasks share their state through `context`, which starts from
+    `seed`: an X-ray centring (XRAY_CENTRING_TASKS, no data collection) seeds
+    the grid to scan, "shape", and the file "prefix".
     """
 
     def __init__(self):
         TaskGroup.__init__(self)
         self.set_name("Unattended collect")
+        self.seed = {}
         self.context = {}
         self.reset_context()
 
     def reset_context(self):
-        self.context = {"found_spots": False}
+        self.context = {"found_spots": False, **self.seed}
+
+    def get_display_name(self):
+        # The name without the number get_name() adds
+        return self._name
 
     def get_data_collection(self):
         """The data collection of the group."""
