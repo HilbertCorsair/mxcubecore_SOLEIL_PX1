@@ -15,6 +15,7 @@ from enum import (
     unique,)
 from shutil import copyfile
 import cv2
+import h5py
 import numpy as np
 from scipy import optimize
 from scipy.ndimage.filters import gaussian_filter
@@ -383,6 +384,11 @@ class PX1XrayCentring(AbstractXrayCentring):
             t0 = time.time()
         else:
             log.info("[UC] X-ray centring on %s (%d x %d cells)", grid.id, grid.num_rows, grid.num_cols)
+            # From here the drawn grid is a scan grid like the unattended
+            # collect's: locked on the sample (prepare), following it as the
+            # scan moves it, faded rather than hidden while omega turns
+            grid.pinned = True
+            grid.selected = False
         self.flag_is_centring = True
 
         # ---- prepare report + snapshots (setup half of do_xcentring) ----
@@ -1266,6 +1272,18 @@ class PX1XrayCentring(AbstractXrayCentring):
                 what="collect server done (%s)" % what,
             ):
                 raise RuntimeError("PX1XrayCentring: %s did not end in %s s" % (what, timeout))
+            # A scan the server refused or broke off ends here, not as missing
+            # data files for the spot finding to trip over later
+            state = self._collect_state()
+            if state in ("FAULT", "ALARM"):
+                try:
+                    status = self.collect_dev.Status()
+                except Exception:
+                    status = "status unavailable"
+                raise RuntimeError(
+                    "PX1XrayCentring: %s ended with the collect server in %s: %s"
+                    % (what, state, status)
+                )
         log.info("[UC] %s axes after: %s", what, ", ".join(
             "%s=%.4f" % (a, self.smargon_hwo.get_position(a)) for a in axes))
 
@@ -1749,9 +1767,37 @@ class PX1XrayCentring(AbstractXrayCentring):
         dozor_cmd.append(f'python /home/experiences/proxima1/com-proxima1/progs/pydozor_libs/dozor_offline2.py -c 5  -n 128 -o {output_dir} -m {master_file}')
         dozor_cmd = ";".join(dozor_cmd)
 
+        # The master links one data file per block of images; the last ones
+        # can still be on their way to disk when the scan ends
+        missing = []
+
+        def data_files_readable():
+            with h5py.File(master_file, "r") as master:
+                data = master["/entry/data"]
+                missing[:] = []
+                for name in data:
+                    try:
+                        data[name]
+                    except KeyError:
+                        missing.append(data.get(name, getlink=True).filename)
+                return not missing
+
+        if not wait_until(data_files_readable, 30, period=0.5, what="data files of %s" % master_file):
+            self.emit('xcentringInfo', 'error', 'mesh data files not readable')
+            raise RuntimeError(
+                "PX1XrayCentring - data files of %s not readable: %s"
+                % (master_file, ", ".join(missing) or "master not readable")
+            )
+
         log.debug('PX1XrayCentring - sending subprocess command for dozor processing')
         log.debug('      command is: \n%s' % dozor_cmd)
-        subprocess.call(dozor_cmd, shell=True)
+        result = subprocess.run(dozor_cmd, shell=True, capture_output=True, text=True)
+        if result.returncode != 0:
+            self.emit('xcentringInfo', 'error', 'dozor failed')
+            raise RuntimeError(
+                "PX1XrayCentring - dozor exited with %s: %s"
+                % (result.returncode, result.stderr.strip()[-2000:])
+            )
 
         # wait for result file to appear on disk
         t0 = time.time()
@@ -1785,7 +1831,9 @@ class PX1XrayCentring(AbstractXrayCentring):
         dials_cmd = 'cd %s ; %s %s %s' % (output_dir, dials_cmd, dials_options, master_file)
         log.debug('PX1XrayCentring - sending subprocess command for dials processing')
         log.debug('      command is: \n%s' % dials_cmd)
-        subprocess.call(dials_cmd, shell=True)
+        if subprocess.call(dials_cmd, shell=True) != 0:
+            self.emit('xcentringInfo', 'error', 'dials failed')
+            raise RuntimeError("PX1XrayCentring - dials.find_spots failed on %s" % master_file)
 
         # wait for result file to appear on disk
         t0 = time.time()
