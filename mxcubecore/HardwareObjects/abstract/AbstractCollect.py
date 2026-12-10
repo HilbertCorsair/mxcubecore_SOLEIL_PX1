@@ -178,12 +178,9 @@ class AbstractCollect(HardwareObject, object):
         """
         self.ready_event.clear()
         self.current_dc_parameters = dc_parameters_list[0]
-        print(f" ******************* cd param list : {self.current_dc_parameters}")
         self.data_collect_task = gevent.spawn(self.do_collect, owner)
         self.ready_event.wait()
         self.ready_event.clear()
-        print('E' *50)
-        print(f'Returning data collection task : {type(self.data_collect_task)}')
         return self.data_collect_task
 
     def do_collect(self, owner):
@@ -337,7 +334,6 @@ class AbstractCollect(HardwareObject, object):
             self.collection_failed(failed_msg)
         """else:
             self.collection_finished()
-            print("Abstract Collect do_collect else collection_finished-> NE DEVRAIT PAS PASSER")
         finally:
             self.data_collection_cleanup()"""
 
@@ -409,7 +405,6 @@ class AbstractCollect(HardwareObject, object):
                 == 0
                 and last_frame > 19
             ):
-                print("Trigger autoprocessinf depuis Abstract Collect Collection finished")
                 self.trigger_auto_processing("after", self.current_dc_parameters, 0)
 
         self.emit(
@@ -646,7 +641,6 @@ class AbstractCollect(HardwareObject, object):
                 collection_id, detector_id = HWR.beamline.lims.store_data_collection(
                     self.current_dc_parameters, self.bl_config
                 )
-                print(f" ==============Abstract collect store data collectio in lims {self.current_dc_parameters['synchrotronMode']}")
 
                 self.current_dc_parameters["collection_id"] = collection_id
                 self.collection_id = collection_id
@@ -756,7 +750,6 @@ class AbstractCollect(HardwareObject, object):
             if motor_position_id:
                 lims_image["motorPositionId"] = motor_position_id
             image_id = HWR.beamline.lims.store_image(lims_image)
-            print(f"Abstract collect------------------------store image in lims image_id:{image_id}")
             return image_id
 
     def update_lims_with_workflow(
@@ -791,7 +784,6 @@ class AbstractCollect(HardwareObject, object):
         try:
             sample_id = int(sample_info["blSampleId"])
             logging.getLogger("HWR").info(sample_id)
-            print(" - AbstractCollect - get_sample_info()")
         except BaseException:
             sample_id = None
 
