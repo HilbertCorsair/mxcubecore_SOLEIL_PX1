@@ -25,6 +25,7 @@ from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects import sample_centring
 from mxcubecore.model.queue_model_objects import CentredPosition
 from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
+from mxcubecore.HardwareObjects.SOLEIL.PX1 import loop_finder
 import math
 import socket as _socket
 
@@ -103,6 +104,9 @@ class PX1MiniDiff(GenericDiffractometer):
         self.pixels_per_mm_y = 0
         self.arrow_step = self.default_arrow_step
         self.backlight = self.get_object_by_role("backlight")
+        # What finds the loop in an automatic centring: "classical"
+        # (loop_finder.py) or "murko"
+        self.finder = self.get_property("centring_finder", "classical")
         self.update_zoom_calibration()
 
         GenericDiffractometer.init(self)
@@ -131,7 +135,9 @@ class PX1MiniDiff(GenericDiffractometer):
             raise MurkoUnavailable("MURKO_HOST / MURKO_PORT are not set")
 
     def is_murko_available(self, timeout=2):
-        """True when murko's port accepts a connection."""
+        """True when murko's port accepts a connection, or murko is not used."""
+        if self.finder != "murko":
+            return True
         try:
             host, port = self._murko_address()
             _socket.create_connection((host, port), timeout).close()
@@ -414,6 +420,65 @@ class PX1MiniDiff(GenericDiffractometer):
             Y.append(y_coord)
             phi_positions.append(angle)
 
+    def estimate_click(self, frame, imgName=None, useInsideLoop=False):
+        """(width, height, y, x) of the loop on frame, in fractions, from the
+        configured finder. The classical one gives no crystal mask, and a
+        zero size when it sees no loop."""
+        if self.finder == "murko":
+            return self.estimate_click_murko(frame, imgName=imgName, useInsideLoop=useInsideLoop)
+        finding = loop_finder.find([frame], self.pixels_per_mm_x)[0]
+        self.crystal_mask = None
+        if imgName:
+            cv2.imwrite(imgName[:-4] + "_classical.jpg", loop_finder.draw(frame, finding))
+        x1, y1, x2, y2 = finding.box or (0, 0, 0, 0)
+        return x2 - x1, y2 - y1, finding.click[1], finding.click[0]
+
+    def px1_center_classical(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
+        """Centre the sample with the classical loop finder (loop_finder.py).
+
+        One rotation per image, as px1_center_murko, but the images are
+        analysed together after the last one: they agree on the loop's column.
+        """
+        self._bring_into_view(phi)
+        frames, names = [], []
+        for i in range(n_points):
+            phi.wait_ready()
+            if i:
+                self.wait_fresh_frame()
+            phi_positions.append(phi.get_position())
+            frame, name = self.takePictureAnalysis()
+            phi.sync_move(phi_positions[-1] + phi_incr, wait=False)
+            frames.append(frame)
+            names.append(name)
+        for frame, name, finding in zip(frames, names, loop_finder.find(frames, self.pixels_per_mm_x)):
+            cv2.imwrite(name[:-4] + "_classical.jpg", loop_finder.draw(frame, finding))
+            X.append(finding.click[0] * frame.shape[1])
+            Y.append(finding.click[1] * frame.shape[0])
+            log.debug("Loop found at [%s;%s]", X[-1], Y[-1])
+
+    def _bring_into_view(self, phi, turns=3, turn=60):
+        """Bring the pin into view when the camera sees nothing of it.
+
+        It is then most likely left of the view: move the left margin onto
+        the beam and look again, then turn omega by turn degrees and look,
+        up to turns times. Raises when there is still nothing: the centring
+        fails and the unattended collect goes on to unmount the sample.
+        """
+        for look in range(turns + 2):
+            if look == 1:
+                logging.getLogger("user_level_log").warning("Nothing in view: moving the pin in")
+                self.move_to_beam(0, self.beam_y)
+                self.wait_device_ready()
+            elif look:
+                phi.sync_move(phi.get_position() + turn)
+            if look:
+                self.wait_fresh_frame()
+            frame = self.takePictureAnalysis()[0]
+            if loop_finder.find([frame], self.pixels_per_mm_x)[0].click != loop_finder.EMPTY_CLICK:
+                return
+        logging.getLogger("user_level_log").error("No sample in view, even after %d turns of %d°" % (turns, turn))
+        raise RuntimeError("no sample in view")
+
     def px1_center_user_input(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
         """ Method to get the user inputs for the centring of the sample
 
@@ -680,7 +745,8 @@ class PX1MiniDiff(GenericDiffractometer):
 
             # TAKE USER INPUT
             if automatic:
-                self.px1_center_murko(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
+                center = self.px1_center_murko if self.finder == "murko" else self.px1_center_classical
+                center(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
             else:
                 self.px1_center_user_input(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
 

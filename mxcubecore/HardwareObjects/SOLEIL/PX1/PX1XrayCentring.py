@@ -460,7 +460,7 @@ class PX1XrayCentring(AbstractXrayCentring):
 
         # Automatic grid coordinates generation from murko analysis
         snapshot, imgName = minidiff.takePictureAnalysis()
-        w, h, r, c = minidiff.estimate_click_murko(snapshot, forceSquaredGrid=False, imgName=imgName, useInsideLoop=useInsideLoop)
+        w, h, r, c = minidiff.estimate_click(snapshot, imgName=imgName, useInsideLoop=useInsideLoop)
         og_h, og_w = int(os.getenv("MURKO_SIZEY")), int(os.getenv("MURKO_SIZEX"))
 
         zoom_position = minidiff.zoom.get_value()
@@ -473,13 +473,14 @@ class PX1XrayCentring(AbstractXrayCentring):
         predicted_height_mm = (h * og_h) / zoom_Z
         predicted_area_mm2 = predicted_width_mm * predicted_height_mm
 
-        if predicted_area_mm2 > self.grid_max_area_mm2 and safeGuard == True:
-            log.warning("GenerateGridFromAnalysis: murko grid area exceeds threshold, setting forced grid size")
+        # No loop seen (area 0) or one too large: a grid of the fallback size
+        if safeGuard and not 0 < predicted_area_mm2 <= self.grid_max_area_mm2:
+            log.warning("GenerateGridFromAnalysis: grid area %.3f mm2 out of range, setting forced grid size", predicted_area_mm2)
             w = maxWidth
             h = maxHeight
 
         if (forceSquaredGrid):
-            _, _, r, c = minidiff.estimate_click_murko(snapshot, forceSquaredGrid=False, imgName=imgName, useInsideLoop=useInsideLoop)
+            _, _, r, c = minidiff.estimate_click(snapshot, imgName=imgName, useInsideLoop=useInsideLoop)
             if (r == 0.5 and c == 0.5):
                 logging.getLogger("HWR").debug('There will be an issue in murko here !!!!!!!!!!!!!!!!!!!!!!!!!!!!')
             w = maxWidth
