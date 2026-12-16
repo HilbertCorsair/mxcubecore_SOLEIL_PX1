@@ -22,7 +22,7 @@ sample seen from every angle: one turn is a tomography of all columns at once.
 4. Classes: naive Bayes. The region (the neck, the loop's rim, the loop's
    inside, outside the loop) gives the prior, edge energy and its consistency the likelihood.
 5. Decision: every sure crystal, all of them together as one; else the
-   likeliest one as a hint, to centre and scan again; else the loop.
+   likeliest one as a hint, its grid holding the loop too; else the loop.
 
 Sizes are in mm and converted with the zoom's calibration. Positions are in
 pixels of the frames given, which are the camera frames shrunk for speed.
@@ -62,12 +62,12 @@ PRIOR = np.array([
 
 
 class Scan(NamedTuple):
-    kind: str  # "crystal" (one or several), "hint" (to scan again) or "loop"
+    kind: str  # "crystal" (one or several), "hint" (not sure) or "loop"
     target: tuple  # (x, u, v): the point to bring to the beam
     axis: float  # the goniometer axis' row
-    omega: float  # the angle to draw the grid at: the loop face on
-    box: tuple  # (x1, y1, x2, y2): the grid around the target at omega, mm
-    probabilities: np.ndarray  # P[class, voxel] over the hull, for review
+    omega: float  # the angle to end at: the loop face on, to draw the grid
+    box: tuple | None  # (x1, y1, x2, y2): the grid around the target at omega, mm
+    probabilities: np.ndarray | None  # P[class, voxel] over the hull, for review
 
 
 def _row(axis, u, v, omega):
@@ -94,16 +94,18 @@ def _sigmoid(z):
     return 1 / (1 + np.exp(-z))
 
 
-def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.05,
+def analyse(frames, omegas, pixels_per_mm, crystals=True, step=4, depth_of_field=0.05,
             rim=0.04, min_crystal=0.01, sure=0.8, likely=0.5, edge=5.0, steady=0.85):
     """Find the loop and the crystals in it on the frames of one turn.
 
     Args:
-        frames: grey frames of one turn of omega, the sample not moved.
+        frames: grey frames of one turn of omega, in the order taken, either
+            way round, the sample not moved.
         omegas: the omega of each frame, degrees.
         pixels_per_mm: the calibration of the frames (zoom and shrink).
-        hints: report a likely but unsure crystal as a hint; otherwise the
-            loop is the target when no crystal is sure.
+        crystals: look for them. Otherwise (a low zoom) the target is the
+            loop, or the pin's tip when no loop can be told apart, at the
+            last frame's omega, and there is no grid.
         step: only every step-th frame is used: plenty of angles.
         depth_of_field: mm, the camera's at this zoom.
         rim: mm, the loop's wire and meniscus, with their blur and the
@@ -118,6 +120,7 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     Raises:
         ValueError: the pin is not in view all along the turn, or no loop.
     """
+    end = omegas[-1]
     frames, omegas = np.asarray(frames)[::step], np.asarray(omegas, float)[::step]
     n, h, w = frames.shape
     cos, sin = np.cos(np.radians(omegas)), np.sin(np.radians(omegas))
@@ -136,9 +139,13 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     # The loop: its column, the frame that sees it face on, its box there
     findings = loop_finder.find(list(frames[:: max(1, n // 12)]), pixels_per_mm, shrink=1, noise=0.5)
     ellipses = [finding.ellipse for finding in findings if finding.ellipse]
-    if not ellipses:
+    if not ellipses and crystals:
         raise ValueError("no loop")
-    c = int(round(ellipses[0][0][0] * w))
+    c = int(round(ellipses[0][0][0] * w)) if ellipses else full[-1]
+    if not crystals:
+        if full[-1] == w - 1 or c not in full or tops[:, c].min() == 0 or bottoms[:, c].max() == h - 1:
+            raise ValueError("the loop is not in view all along the turn")
+        return Scan("loop", (c, *offsets[1:, np.searchsorted(full, c)]), axis, end, None, None)
     a = int(round(np.median([axes[0] for _, axes in ellipses]) * w))
     if c not in full:
         raise ValueError("the loop is not in view all along the turn")
@@ -211,7 +218,7 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     big = mass >= (min_crystal * pixels_per_mm) ** 3
     if (big & (peak >= sure)).any():
         kind, chosen = "crystal", index[big & (peak >= sure)]
-    elif hints and big.any():
+    elif big.any():
         kind, chosen = "hint", index[[np.argmax(np.where(big, mass, 0))]]
     else:
         return loop._replace(probabilities=probabilities)
@@ -223,8 +230,8 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     x_seen = x_[voxels] - target[0]
     y_seen = _row(0, u_[voxels], v_[voxels], grid_omega) - _row(0, *target[1:], grid_omega)
     box = np.array([x_seen.min() - 0.5, y_seen.min() - 0.5, x_seen.max() + 0.5, y_seen.max() + 0.5])
-    if (region[voxels] == 3).any():
-        # Sticking out of the loop, it started in it: the grid holds both
+    if kind == "hint" or (region[voxels] == 3).any():
+        # Not sure, or sticking out of the loop: the grid holds the loop too
         shift = np.subtract(project(loop, grid_omega), (target[0], _row(axis, *target[1:], grid_omega)))
         around = np.array(loop.box) * pixels_per_mm + np.tile(shift, 2)
         box = np.r_[np.minimum(box[:2], around[:2]), np.maximum(box[2:], around[2:])]

@@ -281,6 +281,12 @@ class PX1XrayCentring(AbstractXrayCentring):
                 "not starting the %s centring" % (timeout, zoom)
             )
 
+        # After a mount still running, if any, and once the goniometer has
+        # settled; the mount goes on when its CENTRING phase has failed
+        with md.smargon.procedure("%s centring start" % zoom):
+            if not md.px1env_ho.ready_for_centring():
+                md.prepare_centring()
+
         if not md.move_zoom(zoom):
             raise RuntimeError("PX1XrayCentring: zoom did not reach %s" % zoom)
 
@@ -409,11 +415,7 @@ class PX1XrayCentring(AbstractXrayCentring):
             output_directory = self.get_process_directory()
             self.collect_snapshots(output_directory)
             self.snapshots_to_report()
-            self.minidiff.wait_ready()
-            # Back to the grid's angle by the shortest way: on after the
-            # snapshots' turns rather than back through them
-            self.omega_mot.sync_move(nearest(self.omega_saved, self.omega_mot.get_position()))
-            log.info("[UC-time] grid: report snapshots + omega back %.1f s", time.time() - t0)
+            log.info("[UC-time] grid: report snapshots %.1f s", time.time() - t0)
         if not self.wait_envready():
             self.emit('xcentringInfo', 'running',
                       'Error waiting for environment. Cannot continue')
@@ -1139,6 +1141,8 @@ class PX1XrayCentring(AbstractXrayCentring):
                 break
         else:
             raise RuntimeError("PX1XrayCentring: supervisor never reached the collect phase")
+        # The phase change may move the goniometer: the mesh would turn it back
+        log.info("[UC] grid scan at omega %.2f, omega is %.2f", self.omega_saved, self.omega_mot.get_position())
 
         # program mesh
         self.log_msg("MESH - Programming collect device:")
@@ -1431,10 +1435,6 @@ class PX1XrayCentring(AbstractXrayCentring):
         com = (x*y).sum() / y.sum()
         return com
 
-    def move_omega(self, relative_pos):
-        log.debug('PX1XrayCentring / move omega by %s' % relative_pos)
-        self.omega_mot.sync_move_relative(relative_pos)
-
     def move_best_position(self,omega):
         if None in (self.x_best, self.y_best):
             return
@@ -1666,35 +1666,22 @@ class PX1XrayCentring(AbstractXrayCentring):
     #
     # Supporting actions
     #
-    def collect_snapshots(self,output_directory):
+    def collect_snapshots(self, output_directory):
+        """The report's pictures at the mesh's and the line scans' angles.
+
+        Omega does not turn: the mesh's is taken now, the line scans' come
+        from the 360° scan of the optical centring, none without it.
         """
-        Descript. :
-        """
-        '''
-        if not self.is_sampleview_phase():
-            self.go_to_sampleview()
-            gevent.sleep(2) # allow time to refresh display after
-
-        self.lightarm_hwo.adjustLightLevel()
-        gevent.sleep(2) # allow time to refresh display after
-        '''
-        snapshot_name = '%s_snapshot_0.jpg' % self.get_prefix()
-        snapshot_filename = os.path.join(output_directory, snapshot_name)
-
-        self.save_snapshot(snapshot_filename)
-        self.snapshot_files.append(snapshot_filename)
-
-        for i in range(self.nb_helical_scans):
-            self.move_omega(self.omega_relative)
-            gevent.sleep(0.1)
-            snapshot_name = '%s_snapshot_%d.jpg' % (self.get_prefix(), self.omega_relative * (i+1))
-            snapshot_filename = os.path.join(output_directory, snapshot_name)
-            self.save_snapshot(snapshot_filename)
-            self.snapshot_files.append(snapshot_filename)
-
-        #  this maybe (to be tested return the image from graphics manager without the need to save and load later
-        #
-        #  self.snapshot_image = self.graphics_manager_hwo.save_scene_snapshot(filename_noshape, return_as_array=True, include_items=False)
+        for i in range(self.nb_helical_scans + 1):
+            turn = self.omega_relative * i
+            filename = os.path.join(output_directory, '%s_snapshot_%d.jpg' % (self.get_prefix(), turn))
+            if i == 0:
+                self.save_snapshot(filename)
+            else:
+                picture = self.minidiff.scan_picture(self.omega_saved + turn)
+                if picture is None or not cv2.imwrite(filename, picture):
+                    filename = None
+            self.snapshot_files.append(filename)
 
     def save_snapshot(self, filename):
         self.minidiff.takePictureAnalysis(path=filename)
@@ -2083,6 +2070,8 @@ class PX1XrayCentring(AbstractXrayCentring):
 
     def show_snapshot(self, ax, snap_no):
         snapshot_filename = self.snapshot_files[snap_no]
+        if snapshot_filename is None:
+            return  # no scan, see collect_snapshots
         image = plt.imread(snapshot_filename)
         total_range = self.snapshot_info[snap_no]['range']
         log.debug(" - showing snapshot %d - total_range is %s" % (snap_no, str(total_range)))

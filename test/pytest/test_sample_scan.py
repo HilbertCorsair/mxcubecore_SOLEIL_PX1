@@ -138,6 +138,47 @@ def test_a_crystal_sticking_out_of_the_loop_is_in_the_grid(crystal):
     assert covers(scan, crystal)
 
 
+def test_a_turn_backward_finds_the_same(one_crystal):
+    scan = sample_scan.analyse(one_crystal[::-1], OMEGAS[::-1], PPM)
+    assert scan.kind == "crystal"
+    assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)
+    assert abs(scan.omega - OMEGAS[0]) <= 91  # nearest the end, now 7°
+    assert abs((scan.omega - 330 + 90) % 180 - 90) <= 6  # face on
+
+
+def test_an_unsure_crystal_has_the_loop_in_its_grid(one_crystal):
+    scan = sample_scan.analyse(one_crystal, OMEGAS, PPM, sure=1.1)
+    assert scan.kind == "hint"
+    assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.015 * PPM)
+    assert covers(scan, (LOOP_X, 0, 60, 60))
+
+
+def zoom1(images):
+    """The frames at zoom 1: half the size, the pin still from the left."""
+    scale = 658 / 1269
+    to_zoom1 = np.float32([[scale, 0, 60], [0, scale, 60]])
+    return [cv2.warpAffine(image, to_zoom1, (WIDTH, HEIGHT), borderMode=cv2.BORDER_REPLICATE) for image in images]
+
+
+def test_at_zoom1_the_loop_is_the_target_where_the_turn_ends(one_crystal):
+    scan = sample_scan.analyse(zoom1(one_crystal), OMEGAS, 658 / 4, crystals=False)
+    assert (scan.kind, scan.omega, scan.box) == ("loop", OMEGAS[-1], None)
+    assert scan.target[0] == pytest.approx(60 + LOOP_X * 658 / 1269, abs=6)
+    assert np.array(scan.target[1:]) == pytest.approx(OFFSET * 658 / 1269, abs=2)
+
+
+def test_at_zoom1_a_pin_without_loop_has_its_tip_as_the_target():
+    images = []
+    for omega in np.radians(OMEGAS):
+        y = AXIS + 10 * np.cos(omega) + 5 * np.sin(omega)  # (u, v) = (10, -5)
+        image = np.full((HEIGHT, WIDTH), 180.0)
+        cv2.fillPoly(image, [np.array([(0, y - 60), (0, y + 60), (230, y + 2), (230, y - 2)], np.int32)], 50)
+        images.append(np.clip(image + np.random.default_rng(3).normal(0, 2, image.shape), 0, 255).astype(np.uint8))
+    scan = sample_scan.analyse(images, OMEGAS, 658 / 4, crystals=False)
+    assert 230 - 12 <= scan.target[0] <= 230 + 4  # or the middle of its very end
+    assert np.array(scan.target[1:]) == pytest.approx((10, -5), abs=1.5)
+
+
 def test_a_turn_is_analysed_in_less_than_a_second(one_crystal):
     sample_scan.analyse(one_crystal, OMEGAS, PPM)
     start = time.perf_counter()
