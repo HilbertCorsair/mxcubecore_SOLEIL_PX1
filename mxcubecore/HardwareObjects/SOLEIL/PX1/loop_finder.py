@@ -24,6 +24,10 @@ import numpy as np
 # it in. What follows is up to mxcubecore: look again, then turn omega by up
 # to 3 x 60 degrees, then unmount and go on to the next sample.
 EMPTY_CLICK = (0.0, 0.5)
+# The pin runs past the right edge: the click is on that edge, x = RIGHT_EDGE,
+# in the middle of the pin there. Centring it moves the pin half a frame left;
+# mxcubecore repeats that until the tip is in view.
+RIGHT_EDGE = 1.0
 
 
 class Finding(NamedTuple):
@@ -167,6 +171,8 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
     for grey, mask, top, bottom, tip in zip(greys, masks, tops, bottoms, tips):
         if tip is None:
             findings.append(Finding(EMPTY_CLICK, None, None, 0.0, None))
+        elif tip == width - 1:
+            findings.append(Finding((RIGHT_EDGE, (top[tip] + bottom[tip]) / 2 / height), None, None, 0.0, None))
         elif scores[c] < fit or c >= tip or bottom[c] < top[c]:
             click = (tip / width, (top[tip] + bottom[tip]) / 2 / height)
             findings.append(Finding(click, None, None, 0.0, None))

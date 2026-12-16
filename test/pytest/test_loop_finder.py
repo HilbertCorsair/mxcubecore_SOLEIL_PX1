@@ -89,6 +89,16 @@ def test_vignetted_empty_frames_are_nothing_found():
     assert clicks == [loop_finder.EMPTY_CLICK] * 3
 
 
+def test_pin_past_the_right_edge_clicks_that_edge():
+    def long_pin(image, face_on):  # the loop is out of view, right of the frame
+        cv2.rectangle(image, (0, 300), (WIDTH, 360), 60, -1)
+
+    for finding in loop_finder.find(list(frames(long_pin)), ZOOM1):
+        assert finding.click[0] == loop_finder.RIGHT_EDGE
+        assert pixels(finding.click)[1] == pytest.approx(330, abs=10)
+        assert finding.box is None
+
+
 def test_loop_and_crystal_are_found():
     rgb = [cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB) for frame in frames(fine_pin)]
     findings = loop_finder.find(rgb, ZOOM2)

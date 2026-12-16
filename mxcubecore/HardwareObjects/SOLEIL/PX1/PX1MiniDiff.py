@@ -436,10 +436,11 @@ class PX1MiniDiff(GenericDiffractometer):
     def px1_center_classical(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
         """Centre the sample with the classical loop finder (loop_finder.py).
 
-        One rotation per image, as px1_center_murko, but the images are
-        analysed together after the last one: they agree on the loop's column.
+        First the loop is brought to the beam (_position). Then one rotation
+        per image, as px1_center_murko, but the images are analysed together
+        after the last one: they agree on the loop's column.
         """
-        self._bring_into_view(phi)
+        self._position(phi)
         frames, names = [], []
         for i in range(n_points):
             phi.wait_ready()
@@ -456,28 +457,47 @@ class PX1MiniDiff(GenericDiffractometer):
             Y.append(finding.click[1] * frame.shape[0])
             log.debug("Loop found at [%s;%s]", X[-1], Y[-1])
 
-    def _bring_into_view(self, phi, turns=3, turn=60):
-        """Bring the pin into view when the camera sees nothing of it.
+    def _position(self, phi, turns=3, turn=60, cuts=4):
+        """Bring the loop (or the pin's tip) to the beam before the centring.
 
-        It is then most likely left of the view: move the left margin onto
-        the beam and look again, then turn omega by turn degrees and look,
-        up to turns times. Raises when there is still nothing: the centring
-        fails and the unattended collect goes on to unmount the sample.
+        Looks until the tip is in view, then moves the loop's click onto the
+        beam. When the camera sees nothing, the pin is most likely left of the
+        view: move the left margin onto the beam, then turn omega by turn
+        degrees, up to turns times. When the pin runs past the right edge,
+        move that edge's point onto the beam, up to cuts times. Raises when
+        that is not enough: the centring fails and the unattended collect
+        goes on to unmount the sample.
         """
-        for look in range(turns + 2):
-            if look == 1:
-                logging.getLogger("user_level_log").warning("Nothing in view: moving the pin in")
-                self.move_to_beam(0, self.beam_y)
-                self.wait_device_ready()
-            elif look:
-                phi.sync_move(phi.get_position() + turn)
-            if look:
-                self.wait_fresh_frame()
+        user_log = logging.getLogger("user_level_log")
+        empty = cut = 0
+        while True:
             frame = self.takePictureAnalysis()[0]
-            if loop_finder.find([frame], self.pixels_per_mm_x)[0].click != loop_finder.EMPTY_CLICK:
+            height, width = frame.shape[:2]
+            x, y = loop_finder.find([frame], self.pixels_per_mm_x)[0].click
+            if (x, y) == loop_finder.EMPTY_CLICK:
+                empty += 1
+                if empty > turns + 1:
+                    user_log.error("No sample in view, even after %d turns of %d°" % (turns, turn))
+                    raise RuntimeError("no sample in view")
+                if empty == 1:
+                    user_log.warning("Nothing in view: moving the pin in")
+                    self.move_to_beam(0, self.beam_y)
+                else:
+                    phi.sync_move(phi.get_position() + turn)
+            elif x == loop_finder.RIGHT_EDGE:
+                cut += 1
+                if cut > cuts:
+                    user_log.error("The pin still runs out of view on the right after %d moves" % cuts)
+                    raise RuntimeError("pin out of view on the right")
+                user_log.warning("The pin runs out of view on the right: moving it left")
+                self.move_to_beam(width - 1, y * height)
+            else:
+                self.move_to_beam(x * width, y * height)
+                self.wait_device_ready()
+                self.wait_fresh_frame()
                 return
-        logging.getLogger("user_level_log").error("No sample in view, even after %d turns of %d°" % (turns, turn))
-        raise RuntimeError("no sample in view")
+            self.wait_device_ready()
+            self.wait_fresh_frame()
 
     def px1_center_user_input(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
         """ Method to get the user inputs for the centring of the sample
