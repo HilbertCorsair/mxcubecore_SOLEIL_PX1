@@ -299,8 +299,9 @@ class PX1XrayCentring(AbstractXrayCentring):
         `settle` is accepted for compatibility and ignored: the zoom move is
         waited for on the motor itself.
 
-        Returns True when the centring produced a valid position. Raises when
-        a previous centring is still running or this one does not finish.
+        Returns True when the centring produced a valid position. Raises its
+        error, or when a previous centring is still running or this one does
+        not finish.
         """
         md = self.minidiff
         timeout = timeout or self.optical_centring_timeout
@@ -317,7 +318,7 @@ class PX1XrayCentring(AbstractXrayCentring):
             )
 
         error = getattr(md, "last_centring_error", None)
-        if getattr(error, "abort_queue", False):
+        if isinstance(error, Exception):  # not a GreenletExit, a cancel
             raise error
 
         valid = bool(md.centring_status.get("valid"))

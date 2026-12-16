@@ -385,7 +385,8 @@ def test_a_failed_scan_at_zoom1_is_made_again_the_other_way(beamline, monkeypatc
     assert beamline.centre("zoom1")
     assert beamline.smargon.turns == [-90, 360, -90, 360]
     monkeypatch.setattr(minidiff.sample_scan, "analyse", lambda *args, **kwargs: 1 / 0)
-    assert beamline.centre("zoom1") is None
+    with pytest.raises((RuntimeError, ZeroDivisionError)):
+        beamline.centre("zoom1")
 
 
 def test_a_failed_scan_at_zoom2_takes_the_loop_of_zoom1(beamline, monkeypatch):
@@ -400,14 +401,17 @@ def test_a_failed_scan_at_zoom2_takes_the_loop_of_zoom1(beamline, monkeypatch):
 
 def test_both_scans_failed_is_a_failed_centring(beamline, monkeypatch):
     monkeypatch.setattr(minidiff.sample_scan, "analyse", lambda *args, **kwargs: 1 / 0)
-    assert beamline.centre("zoom1") is None
-    assert beamline.centre("zoom2") is None
+    with pytest.raises((RuntimeError, ZeroDivisionError)):
+        beamline.centre("zoom1")
+    with pytest.raises((RuntimeError, ZeroDivisionError)):
+        beamline.centre("zoom2")
 
 
 def test_a_sample_lost_after_zoom1_is_not_centred(beamline):
     beamline.centre("zoom1")
     beamline.pin = False
-    assert beamline.centre("zoom2") is None
+    with pytest.raises((RuntimeError, ZeroDivisionError)):
+        beamline.centre("zoom2")
 
 
 def test_drawing_and_scanning_the_grid_do_not_turn_omega():

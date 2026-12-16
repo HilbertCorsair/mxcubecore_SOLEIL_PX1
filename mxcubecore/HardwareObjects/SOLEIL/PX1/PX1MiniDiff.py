@@ -1137,15 +1137,10 @@ class PX1MiniDiff(GenericDiffractometer):
             sample_centring.abort_centring()
             # return None
 
-        except (MurkoUnavailable, DarkView):
-            raise  # not a centring result: the caller stops the queue
-
-        except:
-            import traceback
-
-            logging.getLogger("HWR").error(
-                "sample_centring: Exception. %s" % traceback.format_exc()
-            )
+        except Exception:
+            logging.getLogger("HWR").exception("sample_centring: Exception.")
+            if automatic:
+                raise  # kept by centring_done: the caller may stop the queue
 
     def set_chip_mode(self, flag):
         self.chip_mode = flag

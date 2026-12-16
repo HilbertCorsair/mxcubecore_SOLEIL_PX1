@@ -30,6 +30,11 @@ __license__ = "LGPLv3+"
 __category__ = "General"
 
 
+#: An error in the software, not in the sample: every sample would fail, and be
+#: unmounted, one after the other.
+SOFTWARE_ERRORS = (TypeError, AttributeError, NameError, LookupError)
+
+
 class UnattendedTaskQueueEntry(BaseQueueEntry):
     """One step of an unattended collect.
 
@@ -70,11 +75,9 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
         except Exception as ex:
             logging.getLogger("HWR").exception("%s failed", model.label)
             context["found_spots"] = False
-            cls = (
-                QueueAbortedException
-                if getattr(ex, "abort_queue", False)
-                else QueueSkipEntryException
-            )
+            # The queue stops, the sample left mounted, or goes on to unmount it
+            abort = getattr(ex, "abort_queue", isinstance(ex, SOFTWARE_ERRORS))
+            cls = QueueAbortedException if abort else QueueSkipEntryException
             raise cls(f"{model.label} failed: {ex}", self) from ex
 
         if done is False:

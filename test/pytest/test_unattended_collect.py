@@ -193,6 +193,20 @@ def test_a_lost_sample_is_unmounted_not_scanned(
     assert entries[-1].status == QUEUE_ENTRY_STATUS.SUCCESS
 
 
+@pytest.mark.parametrize(
+    ("error", "stops"), [(TypeError, True), (KeyError, True), (RuntimeError, False)]
+)
+def test_a_software_error_stops_the_queue(beamline, group, monkeypatch, error, stops):
+    def fails(self, context, zoom):
+        raise error("in the centring")
+
+    cls, calls = type(beamline.unattended_collect), []
+    monkeypatch.setattr(cls, "optical_centring", fails)
+    _run(beamline, group, calls)
+    names = [name for name, _ in calls]
+    assert names == (METHODS[:2] if stops else [*METHODS[:3], "unmount"])
+
+
 def test_no_grid_scan_after_a_failed_positioning_without_centring(
     beamline, group, monkeypatch
 ):
