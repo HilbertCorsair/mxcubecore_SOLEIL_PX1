@@ -20,7 +20,7 @@ sample seen from every angle: one turn is a tomography of all columns at once.
    few angles; a voxel merely in line with a crystal only at the angles
    where it hides behind it.
 4. Classes: naive Bayes. The region (the neck, the loop's rim, the loop's
-   inside) gives the prior, edge energy and its consistency the likelihood.
+   inside, outside the loop) gives the prior, edge energy and its consistency the likelihood.
 5. Decision: every sure crystal, all of them together as one; else the
    likeliest one as a hint, to centre and scan again; else the loop.
 
@@ -50,11 +50,14 @@ LIKELIHOOD = np.array([
     [0.10, 0.70, 0.05, 0.15],  # noise
 ])
 # P(class | region), regions: the neck (left of the loop), the loop's rim,
-# the loop's inside. A crystal stuck on the rim is less likely than inside.
+# the loop's inside, outside the loop. A crystal stuck on the rim is less
+# likely than inside; what the pin has outside the loop and its stem is a
+# crystal sticking out of the loop, or ice.
 PRIOR = np.array([
     [0.80, 0.05, 0.05, 0.00, 0.05, 0.05],
     [0.00, 0.00, 0.60, 0.05, 0.25, 0.10],
     [0.00, 0.00, 0.00, 0.70, 0.20, 0.10],
+    [0.00, 0.00, 0.10, 0.00, 0.60, 0.30],
 ])
 
 
@@ -144,7 +147,9 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     turns = round((omegas[-1] - omegas[face]) / 180)  # the face-on angle nearest the end
     grid_omega = omegas[face] + 180 * turns
     tip = int(np.flatnonzero(masks[face].any(axis=0))[-1])
-    dy = np.array([tops[face, c], bottoms[face, c]]) - _row(axis, u, v, omegas[face])
+    # All the pin over the loop's columns: a crystal may stick out of the loop
+    columns = slice(max(0, c - a), tip + 1)
+    dy = np.array([tops[face, columns].min(), bottoms[face, columns].max()]) - _row(axis, u, v, omegas[face])
     dy = -dy[::-1] if turns % 2 else dy
     loop = Scan("loop", (c, u, v), axis, grid_omega,
                 tuple(np.array([-a, dy[0], tip - c, dy[1]]) / pixels_per_mm), None)
@@ -176,14 +181,22 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     # 4. Classes
     e, s = _sigmoid((strength - edge) / (0.25 * edge)), _sigmoid((consistency - steady) / 0.05)
     states = np.stack([e * s, e * (1 - s), (1 - e) * s, (1 - e) * (1 - s)])
-    # The rim: near the edge of the loop's ellipse, seen face on
-    b = (bottoms[face, c] - tops[face, c]) / 2
-    centre = (bottoms[face, c] + tops[face, c]) / 2
+    # The rim: near the edge of the loop's ellipse, seen face on. Its height
+    # and middle are the medians over the loop's middle columns: a crystal
+    # sticking out over a few of them does not make the loop bigger. A loop
+    # is round, or longer along the pin: no taller than 1.15 times its length.
+    near = np.arange(c - int(0.3 * a), c + int(0.3 * a) + 1).clip(0, w - 1)
+    span = np.sqrt(1 - ((near - c) / a) ** 2)
+    b = min(np.median((bottoms[face, near] - tops[face, near]) / 2 / span), 1.15 * a)
+    # Its middle row: at its tip, the end of the ellipse, a crystal on its
+    # middle columns does not move it
+    centre = np.median((bottoms[face, tip - int(0.15 * a) : tip + 1] + tops[face, tip - int(0.15 * a) : tip + 1]) / 2)
     on_ellipse = np.hypot((x_ - c) / a, (_row(axis, u_, v_, omegas[face]) - centre) / b)
     # The stem's end, where the loop starts, has long edges too: the neck
     # reaches into the loop by two rims
     rim = rim * pixels_per_mm
-    region = np.where(x_ < c - a + 2 * rim, 0, np.where(on_ellipse >= 1 - rim / min(a, b), 1, 2))
+    band = rim / min(a, b)
+    region = np.select([x_ < c - a + 2 * rim, on_ellipse > 1 + band / 2, on_ellipse >= 1 - band], [0, 3, 1], 2)
     probabilities = PRIOR[region].T * (LIKELIHOOD @ states)
     probabilities /= probabilities.sum(axis=0)
 
@@ -209,4 +222,9 @@ def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.
     x_seen = x_[voxels] - target[0]
     y_seen = _row(0, u_[voxels], v_[voxels], grid_omega) - _row(0, *target[1:], grid_omega)
     box = np.array([x_seen.min() - 0.5, y_seen.min() - 0.5, x_seen.max() + 0.5, y_seen.max() + 0.5])
+    if (region[voxels] == 3).any():
+        # Sticking out of the loop, it started in it: the grid holds both
+        shift = np.subtract(project(loop, grid_omega), (target[0], _row(axis, *target[1:], grid_omega)))
+        around = np.array(loop.box) * pixels_per_mm + np.tile(shift, 2)
+        box = np.r_[np.minimum(box[:2], around[:2]), np.maximum(box[2:], around[2:])]
     return Scan(kind, target, axis, grid_omega, tuple(box / pixels_per_mm), probabilities)

@@ -179,7 +179,10 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
             findings.append(Finding(click, None, None, 0.0, None))
         else:
             y, a, b = (top[c] + bottom[c]) / 2, tip - c, (bottom[c] - top[c]) / 2
-            x1, y1, y2 = max(0, c - a), top[c], bottom[c]
+            # The box holds all the pin over the loop's columns: a crystal
+            # may stick out of the loop
+            x1 = max(0, c - a)
+            y1, y2 = top[x1 : tip + 1].min(), bottom[x1 : tip + 1].max()
             # At full size: (x1, y1) to (tip, y2) is the box
             s = shrink
             sharpness = float(cv2.Laplacian(grey[s * y1 : s * (y2 + 1), s * x1 : s * (tip + 1)], cv2.CV_64F).var())
@@ -187,7 +190,7 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
             axes = (int((1 - rim) * a * s), int((1 - rim) * b * s))
             crystal = _crystal(grey, mask, (c * s, int(y * s)), axes, min_edge * 2 * b * s)
             centre = (c / width, y / height)
-            box = ((c - a) / width, y1 / height, tip / width, y2 / height)
+            box = (x1 / width, y1 / height, tip / width, y2 / height)
             findings.append(Finding(centre, (centre, (a / width, b / height)), box, sharpness, crystal))
     return findings
 

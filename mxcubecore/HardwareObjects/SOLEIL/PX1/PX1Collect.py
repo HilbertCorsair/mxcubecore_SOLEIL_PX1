@@ -64,7 +64,7 @@ from mxcubecore.TaskUtils import *
 from mxcubecore.HardwareObjects.abstract.AbstractCollect import AbstractCollect
 from CreateDirClient import CreateDirectoryClient
 from mxcubecore import HardwareRepository as HWR
-from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
+from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import nearest, wait_until
 
 
 __author__ = "Vicente Rey Bakaikoa"
@@ -508,6 +508,9 @@ class PX1Collect(AbstractCollect):
 
         # self.collect_device.collectAxis = "Omega"
 
+        # The same angle nearest omega: the collect server goes to it as
+        # is, it would unwind every turn the centrings made
+        start_angle = nearest(start_angle, self.omega_hwobj.get_position())
         logging.getLogger("HWR").debug("Programming collect_device with start angle = %s" % start_angle)
         self.collect_device.startAngle = start_angle
 # LEO : CHANGE IN CASE OF 700Hx TO MODE 3 IF DECTRIS CANNOT FIX ISSUE OF TRIGGERING
@@ -761,7 +764,7 @@ class PX1Collect(AbstractCollect):
         self.collect_device.nTrigger = nb_trigger
         self.characterization_total_images = nb_trigger * int(merged_images)
 
-        self.collect_device.startAngle = start_angle
+        self.collect_device.startAngle = nearest(start_angle, self.omega_hwobj.get_position())
         self.collect_device.triggerMode = 2
         self.collect_device.imageName = os.path.splitext(imgname)[0]
 
@@ -867,9 +870,9 @@ class PX1Collect(AbstractCollect):
         # data collection end (or abort)
         #
         logging.getLogger("HWR").info("PX1Collect: finishing data collection ")
-        # return omega to initial position
-        if self.omega_pos_before:
-            self.omega_hwobj.sync_move(self.omega_pos_before)
+        # omega back to the mount angle, the shortest way (it is a rotor)
+        mount = float(self.get_property("mount_omega", -40))
+        self.omega_hwobj.sync_move(nearest(mount, self.omega_hwobj.get_position()))
         self.fastshut_hwobj.close_cmd()
 
         # self.graphics_manager_hwobj.select_camera('oav')

@@ -34,8 +34,9 @@ def cloud(crystals=(CRYSTAL,)):
     r = np.hypot(disc[:, 0], disc[:, 1])
     disc, r = disc[r < 35], r[r < 35]
     parts.append((disc + (LOOP_X, 0, 0), np.where(r > 32, 0.5, 0.01)))
-    for cx, cy in crystals:  # the crystals: boxes 9 x 9 x 6 in the loop
-        parts.append(box((cx - 4.5, cy - 4.5, -3), (cx + 4.5, cy + 4.5, 3), 0.25, 8000))
+    for cx, cy, *size in crystals:  # the crystals: boxes 9 x 9 x 6 unless told
+        sx, sy = size or (9, 9)
+        parts.append(box((cx - sx / 2, cy - sy / 2, -3), (cx + sx / 2, cy + sy / 2, 3), 0.25, 8000))
     points, absorbance = map(np.concatenate, zip(*parts))
     x, along, across = points.T
     turn = np.array([[np.cos(LOOP_PLANE), -np.sin(LOOP_PLANE)], [np.sin(LOOP_PLANE), np.cos(LOOP_PLANE)]])
@@ -116,6 +117,25 @@ def test_several_crystals_make_one_grid():
     assert np.array(scan.target) == pytest.approx(middle, abs=0.01 * PPM)
     # Both, from x = 205.5 to 230.5 and along the loop from -12.5 to 19.5
     assert holds(scan, 25, 32)
+
+
+def covers(scan, crystal):
+    """The grid, around the target at its angle, holds the whole crystal."""
+    x, along, width, length = crystal
+    target = sample_scan.project(scan, scan.omega)
+    corners = [where((x + dx, along + dy)) for dx in (-width / 2, width / 2) for dy in (-length / 2, length / 2)]
+    seen = np.array([sample_scan.project(scan._replace(target=corner), scan.omega) for corner in corners]) - target
+    x1, y1, x2, y2 = np.array(scan.box) * PPM
+    return ((seen >= (x1 - 1, y1 - 1)) & (seen <= (x2 + 1, y2 + 1))).all()
+
+
+@pytest.mark.parametrize("crystal", [(LOOP_X, 38, 9, 20), (LOOP_X - 15, -34, 9, 20)])
+def test_a_crystal_sticking_out_of_the_loop_is_in_the_grid(crystal):
+    # From inside the wire (radius 32 to 35) to 9 to 13 px outside the loop,
+    # on its widest column or off it, on either side
+    scan = sample_scan.analyse(list(frames(cloud((crystal,)), OMEGAS)), OMEGAS, PPM)
+    assert scan.kind == "crystal"
+    assert covers(scan, crystal)
 
 
 def test_a_turn_is_analysed_in_less_than_a_second(one_crystal):

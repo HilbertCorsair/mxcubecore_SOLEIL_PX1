@@ -24,7 +24,7 @@ from mxcubecore.HardwareObjects.GenericDiffractometer import (
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects import sample_centring
 from mxcubecore.model.queue_model_objects import CentredPosition
-from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
+from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import nearest, wait_until
 from mxcubecore.HardwareObjects.SOLEIL.PX1 import loop_finder, sample_scan
 import math
 import socket as _socket
@@ -806,6 +806,8 @@ class PX1MiniDiff(GenericDiffractometer):
             if axis is None or hwobj not in centred_pos:
                 raise RuntimeError("centring: no Smargon axis for %r" % (hwobj,))
             targets[axis] = centred_pos[hwobj]
+        if "omega" in targets:  # the same angle, the shortest way
+            targets["omega"] = nearest(targets["omega"], self.smargon.get_position("omega"))
         logging.getLogger("HWR").info("Centring: moving to %s", targets)
         self.emit_progress_message("Moving sample to centred position...")
         self.smargon.move_motors(targets, wait=True)
@@ -1507,6 +1509,8 @@ class PX1MiniDiff(GenericDiffractometer):
             elif axis not in targets:
                 targets[axis] = float(position)
 
+        if "omega" in targets:  # the same angle, the shortest way
+            targets["omega"] = nearest(targets["omega"], self.smargon.get_position("omega"))
         with self.smargon.procedure("move motors"):
             self.smargon.move_motors(targets, wait=True)
             for motor, position in chi:

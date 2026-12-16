@@ -29,7 +29,7 @@ from mxcubecore.BaseHardwareObjects import HardwareObject
 from PyTango import DeviceProxy
 from mxcubecore.HardwareObjects.SampleView import Shape, Line, Point, Grid
 from mxcubecore.HardwareObjects.CreateDirClient import CreateDirectoryClient
-from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
+from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import nearest, wait_until
 
 log = logging.getLogger('HWR')
 gevent.monkey.patch_all()
@@ -392,7 +392,7 @@ class PX1XrayCentring(AbstractXrayCentring):
             # Scanned at the omega it was drawn at, which prepare() reads
             omega = grid.get_centred_position().as_dict().get("phi")
             if omega is not None:
-                self.omega_mot.sync_move(omega)
+                self.omega_mot.sync_move(nearest(omega, self.omega_mot.get_position()))
         self.flag_is_centring = True
 
         # ---- prepare report + snapshots (setup half of do_xcentring) ----
@@ -410,7 +410,9 @@ class PX1XrayCentring(AbstractXrayCentring):
             self.collect_snapshots(output_directory)
             self.snapshots_to_report()
             self.minidiff.wait_ready()
-            self.omega_mot.sync_move(self.omega_saved)
+            # Back to the grid's angle by the shortest way: on after the
+            # snapshots' turns rather than back through them
+            self.omega_mot.sync_move(nearest(self.omega_saved, self.omega_mot.get_position()))
             log.info("[UC-time] grid: report snapshots + omega back %.1f s", time.time() - t0)
         if not self.wait_envready():
             self.emit('xcentringInfo', 'running',
@@ -1154,7 +1156,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.collect_dev.helicalScan = False
         self.collect_dev.nTrigger = self.mesh_nb_lines
         self.collect_dev.nimages = self.mesh_img_per_line
-        self.collect_dev.startAngle = self.omega_saved
+        self.collect_dev.startAngle = nearest(self.omega_saved, self.omega_mot.get_position())
         self.collect_dev.meshStart = [float(x) for x in (self.mesh_x_start,self.y_start,self.z_start)]
         self.collect_dev.meshEnd = [float(x) for x in (self.mesh_x_end,self.y_end,self.z_end)]
         self.collect_dev.exposurePeriod = self.mesh_exptime
@@ -1219,7 +1221,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         self.collect_dev.characterisation = False
         self.collect_dev.mesh = False
         self.collect_dev.helicalScan = True
-        self.collect_dev.startAngle = omega
+        self.collect_dev.startAngle = nearest(omega, self.omega_mot.get_position())
         self.collect_dev.helicalStart = start_pos
         self.collect_dev.helicalEnd = end_pos
         self.collect_dev.imageWidth = image_width

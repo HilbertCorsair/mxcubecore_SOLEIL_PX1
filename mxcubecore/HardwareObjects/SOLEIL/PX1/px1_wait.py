@@ -31,3 +31,12 @@ def wait_until(predicate, timeout, period=0.1, what="condition"):
             log.warning("Timeout (%.0f s) waiting for %s", timeout, what)
             return False
         gevent.sleep(period)
+
+
+def nearest(angle, current):
+    """The same omega angle as angle (modulo 360°), the one nearest current.
+
+    Omega turns without end: reaching an angle by its absolute value would
+    unwind every turn made since (the readback grows by 360° per centring).
+    """
+    return angle + 360 * round((current - angle) / 360)
