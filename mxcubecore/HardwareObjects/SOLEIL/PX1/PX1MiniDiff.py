@@ -388,7 +388,7 @@ class PX1MiniDiff(GenericDiffractometer):
 
         else:
             logging.getLogger("user_level_log").debug("nothing found on image, click on center")
-            return 0.5, 0.5, 0.5, 0.5
+            return 0, 0, 0.5, 0.5  # no size: no grid
 
         log.debug("Murko finished computing position for image")
 
@@ -450,7 +450,7 @@ class PX1MiniDiff(GenericDiffractometer):
         if self.finder == "murko":
             return self.estimate_click_murko(frame, imgName=imgName, useInsideLoop=useInsideLoop)
         self.crystal_mask = None
-        if self.scan and self.scan[0].box:
+        if self.scan and self.scan[0].box and self._is_placed():
             return self._scan_grid(frame, imgName)
         finding = loop_finder.find([frame], self.pixels_per_mm_x)[0]
         if imgName:
@@ -500,6 +500,15 @@ class PX1MiniDiff(GenericDiffractometer):
         for role, value in target.items():
             if abs(end[role] - value) > 0.02:
                 raise RuntimeError("%s stopped at %.3f instead of %.3f" % (role, end[role], value))
+
+    def turn_face_on(self):
+        """Turn the loop of the last scan face on, as its box is, when the
+        sample is still where the scan put it: a scan at zoom 1 leaves omega
+        where the turn ended."""
+        if self.scan and self.scan[0].box and self._is_placed():
+            omega = nearest(self.scan[0].omega, self.get_omega_position())
+            if abs(omega - self.get_omega_position()) > 1:
+                self._place({}, omega)
 
     def _centred(self, sightings):
         """The goniometer position with the point seen at sightings, [(x, y,
@@ -773,8 +782,9 @@ class PX1MiniDiff(GenericDiffractometer):
 
     def scan_picture(self, omega):
         """The sample at omega, centred, as the last scan saw it (grey, the
-        camera's size and zoom); None without such a scan."""
-        if not self.scan:
+        camera's size and zoom); None without such a scan, or when the sample
+        was moved since."""
+        if not self.scan or not self._is_placed():
             return None
         scan, turn = self.scan
         frame = turn.frames[np.abs((turn.omegas - omega + 180) % 360 - 180).argmin()]
@@ -1216,7 +1226,7 @@ class PX1MiniDiff(GenericDiffractometer):
         mount: the pin is on the goniometer either way.
         """
         log = logging.getLogger("HWR")
-        self.scan = self.placed = None  # they were the last sample's
+        self.scan = self.placed = self.empty = None  # they were the last sample's
         self.last_way = 1
         try:
             log.info("[mount] supervisor -> CENTRING")

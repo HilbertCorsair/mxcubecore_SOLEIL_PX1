@@ -278,8 +278,11 @@ class PX1XrayCentring(AbstractXrayCentring):
 
     def run_positioning(self):
         """Bring the tip of the mounted pin to the beam, at zoom 1. Raises
-        when there is no sample or it cannot be brought there."""
+        when there is no sample or it cannot be brought there. The murko
+        centring does without: it must not depend on the classical finder."""
         self._prepare_optical("zoom1", self.optical_centring_timeout)
+        if self.minidiff.finder == "murko":
+            return True
         t0 = time.time()
         self.minidiff.position()
         log.info("[UC] positioning done in %.1f s", time.time() - t0)
@@ -356,6 +359,7 @@ class PX1XrayCentring(AbstractXrayCentring):
             # The grid is drawn on this image: it must show the sample after the
             # centring's last rotation and XYZ move, not a frame from before.
             self.smargon_hwo.wait_ready()
+            self.minidiff.turn_face_on()
             self.minidiff.wait_fresh_frame()
             log.info("[UC] grid drawn at omega %.2f", self.omega_mot.get_position())
             x1, y1, x2, y2 = self.generateGridFromAnalysis(
@@ -451,6 +455,8 @@ class PX1XrayCentring(AbstractXrayCentring):
             log.exception("Error clearing graphics at end of unattended collect")
         self.found_spots = False
         self.sample_prefix = None
+        # The next pin may be mounted by hand, without mount_finished
+        self.minidiff.scan = self.minidiff.placed = self.minidiff.empty = None
 
         if not unload:
             return
@@ -491,7 +497,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         predicted_height_mm = (h * og_h) / zoom_Z
         predicted_area_mm2 = predicted_width_mm * predicted_height_mm
 
-        if safeGuard and predicted_area_mm2 <= 0:
+        if safeGuard and not predicted_area_mm2 > 0:  # nor NaN, from murko
             # Never a grid beside the sample: the sample is unmounted
             raise RuntimeError("no loop and no crystal to draw a grid on")
         if safeGuard and predicted_area_mm2 > self.grid_max_area_mm2:

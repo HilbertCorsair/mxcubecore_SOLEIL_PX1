@@ -1247,20 +1247,20 @@ class XrayCentring(TaskNode):
 
 
 #: The unattended collect pipeline: (label, method, kwargs, needs).
-#: needs: the result, in the context of the group, without which the task is
+#: needs: the results, in the context of the group, without which the task is
 #: skipped: found_spots, or the method of an earlier task (its last outcome).
 #: "collect" is not a method of the unattended_collect object, it stands for
 #: the UnattendedDataCollection of the group.
 UNATTENDED_TASKS = (
-    ("Positioning", "positioning", {}, None),
-    ("Centring (zoom 1)", "optical_centring", {"zoom": 1}, "positioning"),
-    ("Centring (zoom 2)", "optical_centring", {"zoom": 2}, "positioning"),
-    ("Grid scan", "grid_scan", {}, "optical_centring"),
-    ("Line scan 1", "line_scan", {"index": 0}, "found_spots"),
-    ("Line scan 2", "line_scan", {"index": 1}, "found_spots"),
-    ("Finalize centring", "finalize_centring", {}, "found_spots"),
-    ("Data collection", "collect", {}, "found_spots"),
-    ("Unmount", "unmount", {}, None),
+    ("Positioning", "positioning", {}, ()),
+    ("Centring (zoom 1)", "optical_centring", {"zoom": 1}, ("positioning",)),
+    ("Centring (zoom 2)", "optical_centring", {"zoom": 2}, ("positioning",)),
+    ("Grid scan", "grid_scan", {}, ("positioning", "optical_centring")),
+    ("Line scan 1", "line_scan", {"index": 0}, ("found_spots",)),
+    ("Line scan 2", "line_scan", {"index": 1}, ("found_spots",)),
+    ("Finalize centring", "finalize_centring", {}, ("found_spots",)),
+    ("Data collection", "collect", {}, ("found_spots",)),
+    ("Unmount", "unmount", {}, ()),
 )
 
 #: The X-ray centring on a grid drawn by the user: the centring tasks of the
@@ -1313,7 +1313,7 @@ class UnattendedDataCollection(DataCollection):
 class UnattendedTask(TaskNode):
     """One step of an unattended collect, run by the unattended_collect object."""
 
-    def __init__(self, name, method, kwargs=None, needs=None):
+    def __init__(self, name, method, kwargs=None, needs=()):
         TaskNode.__init__(self)
         self.set_name(name)
         self.set_requires_centring(False)

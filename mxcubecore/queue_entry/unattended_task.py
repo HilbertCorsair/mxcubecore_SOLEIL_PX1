@@ -36,8 +36,8 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
     Calls the method of HWR.beamline.unattended_collect named by the model,
     passing the context shared by the tasks of the parent task group, where
     the outcome is kept under the name of the method: False when the task
-    failed, found nothing or was skipped. A task whose model.needs is False
-    there is skipped; a result that no task has set does not stop it.
+    failed, found nothing or was skipped. A task is skipped when one of its
+    model.needs is False there; a result that no task has set does not stop it.
     """
 
     QMO = queue_model_objects.UnattendedTask
@@ -49,11 +49,12 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
         kwargs = dict(model.kwargs)
 
         context[model.method] = False  # until it is done
-        if model.needs and not context.get(model.needs, True):
+        missing = next((n for n in model.needs if not context.get(n, True)), None)
+        if missing:
             reason = (
                 "no spots found"
-                if model.needs == "found_spots"
-                else f"{model.needs.replace('_', ' ')} failed"
+                if missing == "found_spots"
+                else f"{missing.replace('_', ' ')} failed"
             )
             msg = f"{model.label} skipped, {reason}"
             logging.getLogger("user_level_log").warning(msg)

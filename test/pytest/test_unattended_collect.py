@@ -193,6 +193,18 @@ def test_a_lost_sample_is_unmounted_not_scanned(
     assert entries[-1].status == QUEUE_ENTRY_STATUS.SUCCESS
 
 
+def test_no_grid_scan_after_a_failed_positioning_without_centring(
+    beamline, group, monkeypatch
+):
+    cls, calls = type(beamline.unattended_collect), []
+    monkeypatch.setattr(cls, "positioning", lambda self, context: False)
+    for task in group.get_children()[1:3]:  # unticked by the user
+        task.set_enabled(False)
+        beamline.queue_manager.get_entry_with_model(task).set_enabled(False)
+    _run(beamline, group, calls)
+    assert [name for name, _ in calls] == ["positioning", "unmount"]
+
+
 class FakeXrayCentring:
     """Records the PX1XrayCentring calls of PX1UnattendedCollect."""
 

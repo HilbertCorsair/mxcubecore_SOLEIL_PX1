@@ -329,6 +329,49 @@ def test_nothing_is_sent_while_the_pin_still_moves(beamline):
     assert sent[0] > arrival - 0.1
 
 
+def test_the_loop_is_turned_face_on_for_a_grid_at_zoom1(beamline):
+    assert beamline.centre("zoom1")
+    beamline.md.turn_face_on()
+    assert abs((beamline.smargon.target - beamline.md.scan[0].omega + 90) % 180 - 90) <= 1
+    turns = len(beamline.smargon.turns)
+    beamline.md.turn_face_on()
+    assert len(beamline.smargon.turns) == turns
+    assert beamline.md.estimate_click(beamline.get_rgbimage())[0] > 0
+
+
+def test_a_scan_is_not_used_once_the_sample_has_moved(beamline, monkeypatch):
+    assert beamline.centre("zoom1")
+    monkeypatch.setattr(beamline.md, "_scan_grid", lambda *args: "the scan's", raising=False)
+    assert beamline.md.estimate_click(beamline.get_rgbimage()) == "the scan's"
+    beamline.smargon.at["xOffset"] += 0.1
+    turns = len(beamline.smargon.turns)
+    assert beamline.md.estimate_click(beamline.get_rgbimage()) != "the scan's"
+    assert beamline.md.scan_picture(0) is None
+    beamline.md.turn_face_on()
+    assert len(beamline.smargon.turns) == turns
+
+
+@pytest.mark.parametrize("size", [0, float("nan")])
+def test_no_grid_is_drawn_on_nothing(size):
+    xray = pytest.importorskip("mxcubecore.HardwareObjects.SOLEIL.PX1.PX1XrayCentring")
+    centring = xray.PX1XrayCentring.__new__(xray.PX1XrayCentring)
+    calibration = {"calibrationData": {"pixelsPerMmY": 1269, "pixelsPerMmZ": 1269}}
+    md = types.SimpleNamespace(
+        takePictureAnalysis=lambda: (np.zeros((HEIGHT, WIDTH, 3), np.uint8), "img.jpg"),
+        estimate_click=lambda *args, **kwargs: (size, size, 0.5, 0.5),
+        zoom=types.SimpleNamespace(get_value=lambda: "zoom2", positions={"zoom2": calibration}))
+    with pytest.raises(RuntimeError, match="no loop and no crystal"):
+        centring.generateGridFromAnalysis(md)
+
+
+def test_the_murko_centring_does_without_the_positioning():
+    xray = pytest.importorskip("mxcubecore.HardwareObjects.SOLEIL.PX1.PX1XrayCentring")
+    centring, prepared = xray.PX1XrayCentring.__new__(xray.PX1XrayCentring), []
+    centring._prepare_optical = lambda zoom, timeout: prepared.append(zoom)
+    centring.minidiff = types.SimpleNamespace(finder="murko")  # no position()
+    assert centring.run_positioning() and prepared == ["zoom1"]
+
+
 def test_a_failed_scan_at_zoom1_is_made_again_the_other_way(beamline, monkeypatch):
     analyse, calls = minidiff.sample_scan.analyse, []
 
