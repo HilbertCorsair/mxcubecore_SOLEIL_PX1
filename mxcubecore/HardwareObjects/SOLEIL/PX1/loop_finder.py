@@ -128,7 +128,7 @@ def ellipse_scores(top, bottom, tip):
     return np.pad(scores, (0, width - tip - 1))
 
 
-def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15, shrink=4):
+def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15, shrink=4, noise=2):
     """Find the loop on the frames of one centring, omega turned between them.
 
     Args:
@@ -146,6 +146,7 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
         min_edge: the shortest crystal edge, as a fraction of the loop height.
         shrink: the loop is searched for on frames this many times smaller,
             for speed; its sharpness and crystal are measured at full size.
+        noise: the camera noise is smoothed over this many pixels of images.
 
     Returns:
         One Finding per frame. The loop's column is the same on all of them.
@@ -153,7 +154,7 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
     greys = [im if im.ndim == 2 else cv2.cvtColor(im, cv2.COLOR_RGB2GRAY) for im in images]
     smalls = [cv2.resize(grey, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA) for grey in greys]
     height, width = smalls[0].shape
-    masks = [pin_mask(small, pixels_per_mm / shrink, noise=2 / shrink) for small in smalls]
+    masks = [pin_mask(small, pixels_per_mm / shrink, noise=noise / shrink) for small in smalls]
     rows = np.arange(height)[:, None]
     tops = [np.where(mask, rows, height).min(axis=0) for mask in masks]
     bottoms = [np.where(mask, rows, -1).max(axis=0) for mask in masks]

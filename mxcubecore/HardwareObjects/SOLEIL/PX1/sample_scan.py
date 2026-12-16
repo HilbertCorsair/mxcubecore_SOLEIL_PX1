@@ -1,0 +1,212 @@
+"""Find the crystals in a loop from one 360° turn of omega.
+
+The camera projects along its optical axis (a microscope: orthographic), and
+the goniometer axis runs along the image rows. A point at column x and at
+(u, v) across the axis is seen at column x, row
+
+    y(ω) = axis + u cos ω − v sin ω,    at depth d(ω) = u sin ω + v cos ω
+
+from the plane of focus, which holds the axis. Every column is a slice of the
+sample seen from every angle: one turn is a tomography of all columns at once.
+
+1. Axis and offsets: the middle of the pin's outline in a column follows
+   y = axis + u cos ω − v sin ω, linear in (axis, u, v): one least-squares
+   solve fits every column.
+2. Visual hull: the voxels that the pin's mask covers in (nearly) every frame.
+3. Focus-gated back-projection: every hull voxel collects the edge energy of
+   the pixels it is seen on, weighted by exp(−d²/2σ²), σ the depth of field:
+   only the frames where it was in focus count. A crystal's edges are there
+   whenever it is in focus (consistent); a glare or a reflection only at a
+   few angles; a voxel merely in line with a crystal only at the angles
+   where it hides behind it.
+4. Classes: naive Bayes. The region (the neck, the loop's rim, the loop's
+   inside) gives the prior, edge energy and its consistency the likelihood.
+5. Decision: every sure crystal, all of them together as one; else the
+   likeliest one as a hint, to centre and scan again; else the loop.
+
+Sizes are in mm and converted with the zoom's calibration. Positions are in
+pixels of the frames given, which are the camera frames shrunk for speed.
+"""
+
+from typing import NamedTuple
+
+import cv2
+import numpy as np
+from scipy import ndimage
+
+from mxcubecore.HardwareObjects.SOLEIL.PX1 import loop_finder
+
+CLASSES = ("stem", "base", "wire", "inner", "crystal", "noise")
+# P(features | class) for the features (edges, consistent): (yes, yes),
+# (yes, no), (no, yes), (no, no). The film inside the loop has no edges;
+# the wire and the stem have them as a crystal does; a glare is not
+# consistent.
+LIKELIHOOD = np.array([
+    [0.30, 0.20, 0.20, 0.30],  # stem
+    [0.30, 0.20, 0.20, 0.30],  # base
+    [0.60, 0.20, 0.10, 0.10],  # wire
+    [0.02, 0.10, 0.18, 0.70],  # inner
+    [0.85, 0.05, 0.05, 0.05],  # crystal
+    [0.10, 0.70, 0.05, 0.15],  # noise
+])
+# P(class | region), regions: the neck (left of the loop), the loop's rim,
+# the loop's inside. A crystal stuck on the rim is less likely than inside.
+PRIOR = np.array([
+    [0.80, 0.05, 0.05, 0.00, 0.05, 0.05],
+    [0.00, 0.00, 0.60, 0.05, 0.25, 0.10],
+    [0.00, 0.00, 0.00, 0.70, 0.20, 0.10],
+])
+
+
+class Scan(NamedTuple):
+    kind: str  # "crystal" (one or several), "hint" (to scan again) or "loop"
+    target: tuple  # (x, u, v): the point to bring to the beam
+    axis: float  # the goniometer axis' row
+    omega: float  # the angle to draw the grid at: the loop face on
+    box: tuple  # (x1, y1, x2, y2): the grid around the target at omega, mm
+    probabilities: np.ndarray  # P[class, voxel] over the hull, for review
+
+
+def _row(axis, u, v, omega):
+    """The row a point at (u, v) across the axis is seen on at omega."""
+    return axis + u * np.cos(np.radians(omega)) - v * np.sin(np.radians(omega))
+
+
+def project(scan, omega):
+    """(x, y): where the scan's target is seen at omega."""
+    x, u, v = scan.target
+    return x, _row(scan.axis, u, v, omega)
+
+
+def _edges(frame, mask, size):
+    """Edge energy around each pixel, in units of the background's."""
+    blur = cv2.GaussianBlur(frame.astype(np.float32), (0, 0), 0.7)
+    energy = cv2.dilate(np.abs(cv2.Laplacian(blur, cv2.CV_32F)), np.ones((size, size)))
+    background = energy[::4, ::4][~mask[::4, ::4]]
+    return energy / (np.median(background) if background.size else 1) + 1e-6
+
+
+def _sigmoid(z):
+    return 1 / (1 + np.exp(-z))
+
+
+def analyse(frames, omegas, pixels_per_mm, hints=True, step=4, depth_of_field=0.05,
+            rim=0.04, min_crystal=0.01, sure=0.8, likely=0.5, edge=5.0, steady=0.85):
+    """Find the loop and the crystals in it on the frames of one turn.
+
+    Args:
+        frames: grey frames of one turn of omega, the sample not moved.
+        omegas: the omega of each frame, degrees.
+        pixels_per_mm: the calibration of the frames (zoom and shrink).
+        hints: report a likely but unsure crystal as a hint; otherwise the
+            loop is the target when no crystal is sure.
+        step: only every step-th frame is used: plenty of angles.
+        depth_of_field: mm, the camera's at this zoom.
+        rim: mm, the loop's wire and meniscus, with their blur and the
+            halo their edges leave in the back-projection.
+        min_crystal: mm, the smallest crystal.
+        sure, likely: P(crystal) of a sure crystal, of a hint.
+        edge: edge energy, in background units, that counts as an edge.
+        steady: the fraction of the in-focus frames a crystal's edges are
+            seen in: a voxel merely in line with an edge is seen on it in
+            fewer.
+
+    Raises:
+        ValueError: the pin is not in view all along the turn, or no loop.
+    """
+    frames, omegas = np.asarray(frames)[::step], np.asarray(omegas, float)[::step]
+    n, h, w = frames.shape
+    cos, sin = np.cos(np.radians(omegas)), np.sin(np.radians(omegas))
+    masks = np.array([loop_finder.pin_mask(f, pixels_per_mm, noise=0.5) for f in frames], bool)
+
+    # 1. The axis and each column's offsets
+    rows = np.arange(h)[:, None]
+    tops, bottoms = np.where(masks, rows, h).min(axis=1), np.where(masks, rows, -1).max(axis=1)
+    full = np.flatnonzero((bottoms >= 0).all(axis=0))  # columns seen in every frame
+    if full.size < 3:
+        raise ValueError("the pin is not in view all along the turn")
+    fit = np.stack([np.ones(n), cos, -sin], axis=1)
+    offsets = np.linalg.lstsq(fit, (tops + bottoms)[:, full] / 2, rcond=None)[0]
+    axis = float(np.median(offsets[0]))
+
+    # The loop: its column, the frame that sees it face on, its box there
+    findings = loop_finder.find(list(frames[:: max(1, n // 12)]), pixels_per_mm, shrink=1, noise=0.5)
+    ellipses = [finding.ellipse for finding in findings if finding.ellipse]
+    if not ellipses:
+        raise ValueError("no loop")
+    c = int(round(ellipses[0][0][0] * w))
+    a = int(round(np.median([axes[0] for _, axes in ellipses]) * w))
+    if c not in full:
+        raise ValueError("the loop is not in view all along the turn")
+    u, v = offsets[1:, np.searchsorted(full, c)]
+    height = np.pad(bottoms[:, c] - tops[:, c], 3, mode="wrap")  # a turn: round
+    face = int(np.convolve(height, np.ones(7), "valid").argmax())
+    turns = round((omegas[-1] - omegas[face]) / 180)  # the face-on angle nearest the end
+    grid_omega = omegas[face] + 180 * turns
+    tip = int(np.flatnonzero(masks[face].any(axis=0))[-1])
+    dy = np.array([tops[face, c], bottoms[face, c]]) - _row(axis, u, v, omegas[face])
+    dy = -dy[::-1] if turns % 2 else dy
+    loop = Scan("loop", (c, u, v), axis, grid_omega,
+                tuple(np.array([-a, dy[0], tip - c, dy[1]]) / pixels_per_mm), None)
+
+    # 2. The visual hull of the loop, around the axis
+    x0, x1 = max(0, c - a), tip + 1
+    radius = int(np.abs(np.nonzero(masks[:, :, x0:x1])[1] - axis).max()) + 2
+    U, V = np.mgrid[-radius : radius + 1, -radius : radius + 1]
+    count = np.zeros(U.shape + (x1 - x0,), np.uint8)
+    some = range(0, n, max(1, n // 40))
+    for k in some:
+        p = np.rint(axis + U * cos[k] - V * sin[k]).astype(int)
+        count += masks[k][p.clip(0, h - 1), x0:x1] & ((p >= 0) & (p < h))[..., None]
+    iu, iv, ix = np.nonzero(count >= 0.9 * len(some))
+    u_, v_, x_ = iu - radius, iv - radius, ix + x0
+
+    # 3. Focus-gated back-projection of the edges on the hull
+    size = max(3, int(min_crystal * pixels_per_mm)) | 1
+    energy = np.array([_edges(f, m, size) for f, m in zip(frames, masks)], np.float32)
+    across = np.stack([u_, v_]).astype(np.float32)
+    p = np.rint(axis + np.stack([cos, -sin], axis=1).astype(np.float32) @ across).astype(np.int32)
+    seen = (p >= 0) & (p < h)
+    depth = np.stack([sin, cos], axis=1).astype(np.float32) @ across
+    focus = np.exp(-0.5 * (depth / (depth_of_field * pixels_per_mm / 2)) ** 2) * seen + 1e-9
+    f = energy[np.arange(n)[:, None], p.clip(0, h - 1), x_]
+    strength = (focus * f).sum(axis=0) / focus.sum(axis=0)
+    consistency = (focus * (f > edge)).sum(axis=0) / focus.sum(axis=0)
+
+    # 4. Classes
+    e, s = _sigmoid((strength - edge) / (0.25 * edge)), _sigmoid((consistency - steady) / 0.05)
+    states = np.stack([e * s, e * (1 - s), (1 - e) * s, (1 - e) * (1 - s)])
+    # The rim: near the edge of the loop's ellipse, seen face on
+    b = (bottoms[face, c] - tops[face, c]) / 2
+    centre = (bottoms[face, c] + tops[face, c]) / 2
+    on_ellipse = np.hypot((x_ - c) / a, (_row(axis, u_, v_, omegas[face]) - centre) / b)
+    # The stem's end, where the loop starts, has long edges too: the neck
+    # reaches into the loop by two rims
+    rim = rim * pixels_per_mm
+    region = np.where(x_ < c - a + 2 * rim, 0, np.where(on_ellipse >= 1 - rim / min(a, b), 1, 2))
+    probabilities = PRIOR[region].T * (LIKELIHOOD @ states)
+    probabilities /= probabilities.sum(axis=0)
+
+    # 5. Crystals: all the sure ones as one, else the likeliest as a hint
+    crystal = np.zeros(count.shape, np.float32)
+    crystal[iu, iv, ix] = probabilities[CLASSES.index("crystal")]
+    labels, found = ndimage.label(crystal > likely)
+    index = np.arange(1, found + 1)
+    mass = np.asarray(ndimage.sum(crystal, labels, index)).reshape(-1)
+    peak = np.asarray(ndimage.maximum(crystal, labels, index)).reshape(-1)
+    big = mass >= (min_crystal * pixels_per_mm) ** 3
+    if (big & (peak >= sure)).any():
+        kind, chosen = "crystal", index[big & (peak >= sure)]
+    elif hints and big.any():
+        kind, chosen = "hint", index[[np.argmax(np.where(big, mass, 0))]]
+    else:
+        return loop._replace(probabilities=probabilities)
+    p_crystal = probabilities[CLASSES.index("crystal")]
+    voxels = np.isin(labels[iu, iv, ix], chosen)
+    target = tuple(np.average(np.stack([x_, u_, v_])[:, voxels], axis=1, weights=p_crystal[voxels]))
+    # The grid holds the sure voxels: the crystals' edges blur into the ones around
+    voxels &= p_crystal >= (sure if kind == "crystal" else likely)
+    x_seen = x_[voxels] - target[0]
+    y_seen = _row(0, u_[voxels], v_[voxels], grid_omega) - _row(0, *target[1:], grid_omega)
+    box = np.array([x_seen.min() - 0.5, y_seen.min() - 0.5, x_seen.max() + 0.5, y_seen.max() + 0.5])
+    return Scan(kind, target, axis, grid_omega, tuple(box / pixels_per_mm), probabilities)

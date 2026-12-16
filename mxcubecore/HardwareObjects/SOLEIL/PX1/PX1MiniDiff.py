@@ -25,7 +25,7 @@ from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects import sample_centring
 from mxcubecore.model.queue_model_objects import CentredPosition
 from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import wait_until
-from mxcubecore.HardwareObjects.SOLEIL.PX1 import loop_finder
+from mxcubecore.HardwareObjects.SOLEIL.PX1 import loop_finder, sample_scan
 import math
 import socket as _socket
 
@@ -107,6 +107,10 @@ class PX1MiniDiff(GenericDiffractometer):
         # What finds the loop in an automatic centring: "classical"
         # (loop_finder.py) or "murko"
         self.finder = self.get_property("centring_finder", "classical")
+        # At this zoom the classical centring is one turn of omega
+        # (sample_scan.py) instead of n clicks; empty: never
+        self.scan_zoom = self.get_property("centring_scan_zoom", "zoom2")
+        self.scan_grid = None  # the last scan's grid, see estimate_click
         self.update_zoom_calibration()
 
         GenericDiffractometer.init(self)
@@ -183,11 +187,13 @@ class PX1MiniDiff(GenericDiffractometer):
         )
         return CURRENT_CENTRING
 
+    pictures = "/home/experiences/proxima1/com-proxima1/arthur_mxcube/MurkoImagingTest"
+
     def takePictureAnalysis(self, folder='MurkoImagingTest', path=None):
         """
         would be great to integrate InFine the different lighting conditions with the ringlight
         """
-        pathing = "/home/experiences/proxima1/com-proxima1/arthur_mxcube/" + folder
+        pathing = os.path.join(os.path.dirname(self.pictures), folder)
         os.makedirs(pathing, exist_ok=True)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         img = None
@@ -426,6 +432,8 @@ class PX1MiniDiff(GenericDiffractometer):
         zero size when it sees no loop."""
         if self.finder == "murko":
             return self.estimate_click_murko(frame, imgName=imgName, useInsideLoop=useInsideLoop)
+        if self.scan_grid:
+            return self._scan_grid(frame, imgName)
         finding = loop_finder.find([frame], self.pixels_per_mm_x)[0]
         self.crystal_mask = None
         if imgName:
@@ -498,6 +506,105 @@ class PX1MiniDiff(GenericDiffractometer):
                 return
             self.wait_device_ready()
             self.wait_fresh_frame()
+
+    def px1_center_scan(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr, motors):
+        """Centre the crystals, or else the loop, from one turn of omega.
+
+        The loop is first brought to the beam (_position), then omega turns
+        once and sample_scan.py reconstructs the sample. A likely but unsure
+        crystal (a hint) is centred and scanned once more. The scan gives
+        the clicks a perfect n-click centring would give, at angles ending
+        at the grid's: _px1_center computes and makes the move from them as
+        for the others. When the scan fails, n clicks are taken instead.
+
+        motors: (sampx, sampy, phiy), to centre a hint.
+        """
+        self._position(phi)
+        try:
+            scan = self._scan(phi)
+            if scan.kind == "hint":
+                self._centre_on(scan, phi, n_points, phi_incr, motors)
+                scan = self._scan(phi, hints=False)
+        except Exception as error:
+            log.exception("The 360° scan failed")
+            logging.getLogger("user_level_log").warning("Scan failed (%s): centring with %d clicks" % (error, n_points))
+            return self.px1_center_classical(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
+        logging.getLogger("user_level_log").info("Scan: centring on the %s" % scan.kind)
+        for x, y, omega in self._clicks(scan, n_points, phi_incr):
+            X.append(x)
+            Y.append(y)
+            phi_positions.append(omega)
+        self.scan_grid = (scan.box, scan.kind == "crystal")
+
+    scan_shrink = 4  # the scan's frames are the camera's shrunk this many times
+
+    def _scan(self, phi, hints=True, turn=360, timeout=30):
+        """Turn omega once, keep every camera frame (shrunk, grey), analyse them.
+
+        Each frame's omega comes from a straight line fitted to the omega
+        read around each frame against time: the reading lags and may come
+        from a cache. Saves the turn as scan_<time>.npz in pictures, for
+        review.
+        """
+        cam, shrink = camera(), self.scan_shrink
+        start, frames, times, readings = phi.get_position(), [], [], []
+        phi.sync_move(start + turn, wait=False)
+        last, deadline = cam.get_image_id(), time.time() + timeout
+        while not readings or readings[-1] < start + turn - 0.5:
+            if time.time() > deadline:
+                raise RuntimeError("omega did not turn in %d s" % timeout)
+            if cam.get_image_id() == last:
+                gevent.sleep(0.002)
+                continue
+            last, before = cam.get_image_id(), phi.get_position()
+            grey = cv2.cvtColor(cam.get_rgbimage(), cv2.COLOR_RGB2GRAY)
+            frames.append(cv2.resize(grey, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA))
+            times.append(time.time())
+            readings.append((before + phi.get_position()) / 2)
+        phi.wait_ready()
+        times, readings = np.array(times), np.array(readings)
+        turning = (readings > start + 5) & (readings < start + turn - 5)
+        omegas = np.polyval(np.polyfit(times[turning], readings[turning], 1), times).clip(start, start + turn)
+        # Compressing takes seconds: in a thread, the centring goes on
+        gevent.get_hub().threadpool.spawn(
+            np.savez_compressed, os.path.join(self.pictures, time.strftime("scan_%Y%m%d-%H%M%S.npz")),
+            frames=np.array(frames), omegas=omegas, pixels_per_mm=self.pixels_per_mm_x / shrink)
+        log.info("Scan: %d frames over %.0f° in %.1f s", len(frames), omegas[-1] - omegas[0], times[-1] - times[0])
+        return sample_scan.analyse(frames, omegas, self.pixels_per_mm_x / shrink, hints=hints)
+
+    def _clicks(self, scan, n_points, phi_incr):
+        """(x, y, omega) of the scan's target, camera pixels, n angles phi_incr
+        apart: one more turn of phi_incr ends at the grid's angle."""
+        shrink = self.scan_shrink
+        for i in range(n_points, 0, -1):
+            omega = scan.omega - i * phi_incr
+            x, y = sample_scan.project(scan, omega)
+            yield x * shrink + (shrink - 1) / 2, y * shrink + (shrink - 1) / 2, omega
+
+    def _centre_on(self, scan, phi, n_points, phi_incr, motors):
+        """Bring the scan's target onto the beam, at the grid's angle."""
+        X, Y, phis = zip(*self._clicks(scan, n_points, phi_incr))
+        point = self.px1_center_computations(X, Y, self.beam_x, self.beam_y, phis, 90, n_points)
+        centred = self.px1_center_move_motors(point, motors, self.pixels_per_mm_x, scan.omega, phi)
+        self.move_to_centred(centred, motors + (phi,))
+        self.wait_fresh_frame()
+
+    def _scan_grid(self, frame, imgName):
+        """(width, height, y, x) of the last scan's grid, in fractions of
+        frame: the scan's target is on the beam. Around crystals, 2 more
+        cells on each side."""
+        (x1, y1, x2, y2), crystal = self.scan_grid
+        if crystal:
+            cell_x, cell_y = HWR.beamline.beam.get_beam_size()
+            x1, y1, x2, y2 = x1 - 2 * cell_x, y1 - 2 * cell_y, x2 + 2 * cell_x, y2 + 2 * cell_y
+        height, width = frame.shape[:2]
+        left, right = (self.beam_x + np.array([x1, x2]) * self.pixels_per_mm_x).astype(int)
+        top, bottom = (self.beam_y + np.array([y1, y2]) * self.pixels_per_mm_y).astype(int)
+        if imgName:
+            drawing = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            cv2.rectangle(drawing, (left, top), (right, bottom), (0, 200, 0) if crystal else (255, 0, 0), 2)
+            cv2.imwrite(imgName[:-4] + "_scan.jpg", drawing)
+        return (right - left) / width, (bottom - top) / height, (top + bottom) / 2 / height, (left + right) / 2 / width
 
     def px1_center_user_input(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
         """ Method to get the user inputs for the centring of the sample
@@ -764,9 +871,14 @@ class PX1MiniDiff(GenericDiffractometer):
         try:
 
             # TAKE USER INPUT
-            if automatic:
-                center = self.px1_center_murko if self.finder == "murko" else self.px1_center_classical
-                center(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
+            self.scan_grid = None
+            if automatic and self.finder == "murko":
+                self.px1_center_murko(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
+            elif automatic and self._at_scan_zoom():
+                self.px1_center_scan(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr,
+                                     (sampx, sampy, phiy))
+            elif automatic:
+                self.px1_center_classical(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
             else:
                 self.px1_center_user_input(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
 
@@ -1188,6 +1300,13 @@ class PX1MiniDiff(GenericDiffractometer):
         return state == self.zoom.STATES.READY or str(
             getattr(state, "name", state)
         ).upper() in ("READY", "ON", "STANDBY")
+
+    def _at_scan_zoom(self):
+        """At the zoom where the classical centring is a 360° scan."""
+        try:
+            return bool(self.scan_zoom) and self._zoom_at(self._zoom_member(self.scan_zoom))
+        except ValueError:
+            return False
 
     def move_zoom(self, zoom, timeout=30):
         """Move the zoom to a predefined position and wait until it is there.
