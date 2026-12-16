@@ -477,9 +477,11 @@ class PX1XrayCentring(AbstractXrayCentring):
         predicted_height_mm = (h * og_h) / zoom_Z
         predicted_area_mm2 = predicted_width_mm * predicted_height_mm
 
-        # No loop seen (area 0) or one too large: a grid of the fallback size
-        if safeGuard and not 0 < predicted_area_mm2 <= self.grid_max_area_mm2:
-            log.warning("GenerateGridFromAnalysis: grid area %.3f mm2 out of range, setting forced grid size", predicted_area_mm2)
+        if safeGuard and predicted_area_mm2 <= 0:
+            # Never a grid beside the sample: the sample is unmounted
+            raise RuntimeError("no loop and no crystal to draw a grid on")
+        if safeGuard and predicted_area_mm2 > self.grid_max_area_mm2:
+            log.warning("GenerateGridFromAnalysis: grid area %.3f mm2 too large, setting forced grid size", predicted_area_mm2)
             w = maxWidth
             h = maxHeight
 

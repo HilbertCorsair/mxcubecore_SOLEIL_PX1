@@ -43,6 +43,13 @@ class AbstractUnattendedCollect(HardwareObject):
     def murko(self):
         return self.get_object_by_role("murko")
 
+    def positioning(self, context: dict) -> bool:
+        """Bring the mounted sample into view, its tip on the beam.
+
+        Nothing to do where the mount does it.
+        """
+        return True
+
     @abc.abstractmethod
     def optical_centring(self, context: dict, zoom: int) -> bool:
         """Centre the loop optically at the given zoom step (1: low, 2: high)."""

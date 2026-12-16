@@ -40,6 +40,10 @@ class UnattendedCollectMockup(AbstractUnattendedCollect):
     def _wait(self):
         gevent.sleep(self.task_time)
 
+    def positioning(self, context):
+        self._wait()
+        return True
+
     def optical_centring(self, context, zoom):
         self._wait()
         return True

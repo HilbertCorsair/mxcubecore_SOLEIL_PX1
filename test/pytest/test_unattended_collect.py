@@ -67,12 +67,12 @@ def _group(beamline, tasks=qmo.UNATTENDED_TASKS, seed=None):
     group.seed = dict(seed or {})
     group_entry = _add(beamline, sample, sample_entry, group)
 
-    for label, method, kwargs, needs_spots in tasks:
+    for label, method, kwargs, needs in tasks:
         if method == qmo.UnattendedDataCollection.method:
             task = qmo.UnattendedDataCollection()
             task.get_path_template().base_prefix = "prefix"
         else:
-            task = qmo.UnattendedTask(label, method, kwargs, needs_spots)
+            task = qmo.UnattendedTask(label, method, kwargs, needs)
         _add(beamline, group, group_entry, task)
 
     return group
@@ -161,9 +161,36 @@ def test_no_spots_skips_to_unmount(beamline, group):
     calls = []
     entries = _run(beamline, group, calls)
 
-    assert [name for name, _ in calls] == [*METHODS[:3], "unmount"]
-    assert [e.status for e in entries[2:7]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
-    assert entries[7].status == QUEUE_ENTRY_STATUS.SUCCESS
+    assert [name for name, _ in calls] == [*METHODS[:4], "unmount"]
+    assert [e.status for e in entries[3:8]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
+    assert entries[8].status == QUEUE_ENTRY_STATUS.SUCCESS
+
+
+@pytest.mark.parametrize(
+    ("failing", "run"),
+    [
+        (("positioning",), ["positioning", "unmount"]),
+        ((1, 2), [*METHODS[:3], "unmount"]),
+        ((1,), METHODS),  # the zoom 2 centring made up for it
+        ((2,), [*METHODS[:3], "unmount"]),
+    ],
+)
+@pytest.mark.parametrize("raises", [True, False])
+def test_a_lost_sample_is_unmounted_not_scanned(
+    beamline, group, monkeypatch, failing, run, raises
+):
+    cls, calls = type(beamline.unattended_collect), []
+
+    def task(self, context, zoom="positioning"):
+        if zoom in failing and raises:
+            raise RuntimeError("no sample")
+        return zoom not in failing
+
+    monkeypatch.setattr(cls, "positioning", task)
+    monkeypatch.setattr(cls, "optical_centring", task)
+    entries = _run(beamline, group, calls)
+    assert [name for name, _ in calls] == list(run)
+    assert entries[-1].status == QUEUE_ENTRY_STATUS.SUCCESS
 
 
 class FakeXrayCentring:
@@ -223,7 +250,7 @@ def test_px1_adapter(beamline, group, spots):
     else:
         assert xray_centring.calls == [*start, ("grid",), ("end", True)]
         assert calls == []
-        assert [e.status for e in entries[2:7]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
+        assert [e.status for e in entries[3:8]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
 
 
 @pytest.mark.parametrize("spots", [True, False])

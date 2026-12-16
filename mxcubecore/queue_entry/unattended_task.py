@@ -34,7 +34,10 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
     """One step of an unattended collect.
 
     Calls the method of HWR.beamline.unattended_collect named by the model,
-    passing the context shared by the tasks of the parent task group.
+    passing the context shared by the tasks of the parent task group, where
+    the outcome is kept under the name of the method: False when the task
+    failed, found nothing or was skipped. A task whose model.needs is False
+    there is skipped; a result that no task has set does not stop it.
     """
 
     QMO = queue_model_objects.UnattendedTask
@@ -45,8 +48,15 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
         context = model.get_parent().context
         kwargs = dict(model.kwargs)
 
-        if model.needs_spots and not context.get("found_spots"):
-            msg = f"{model.label} skipped, no spots found"
+        context[model.method] = False  # until it is done
+        if model.needs and not context.get(model.needs, True):
+            reason = (
+                "no spots found"
+                if model.needs == "found_spots"
+                else f"{model.needs.replace('_', ' ')} failed"
+            )
+            msg = f"{model.label} skipped, {reason}"
+            logging.getLogger("user_level_log").warning(msg)
             raise QueueSkipEntryException(msg, self)
 
         if model.method == "unmount":
@@ -69,6 +79,7 @@ class UnattendedTaskQueueEntry(BaseQueueEntry):
         if done is False:
             context["found_spots"] = False
             raise QueueSkipEntryException(f"{model.label} found nothing", self)
+        context[model.method] = True
 
     def _is_last_sample(self):
         """True when no other sample will be mounted after this one."""
