@@ -618,6 +618,7 @@ class PX1MiniDiff(GenericDiffractometer):
         """
         user_log = logging.getLogger("user_level_log")
         self.placed = self.scan = self.empty = None
+        self.update_zoom_calibration()  # read only when the zoom moves
         try:
             with self.smargon.procedure("positioning"):
                 for _ in range(2):
@@ -653,6 +654,7 @@ class PX1MiniDiff(GenericDiffractometer):
         """
         user_log = logging.getLogger("user_level_log")
         crystals = not self._zoom_at(self._zoom_member("zoom1"))
+        self.update_zoom_calibration()  # read only when the zoom moves
         if not self._is_placed():
             self.position()
         known = self.scan if crystals else None  # of the same sample: placed
@@ -1498,6 +1500,8 @@ class PX1MiniDiff(GenericDiffractometer):
         """
         member = self._zoom_member(zoom)
         if self._zoom_at(member) and self._zoom_ready():
+            # Never read yet if the zoom has not moved since the start
+            self.update_zoom_calibration()
             return True
 
         t0 = time.time()

@@ -115,9 +115,21 @@ class Beamline:
         self.md = md = minidiff.PX1MiniDiff.__new__(minidiff.PX1MiniDiff)
         md.smargon, md.finder, md.pictures, md.scan = self.smargon, "classical", str(tmp_path), None
         md.light_arm = types.SimpleNamespace(_adjust_light_level=lambda: None)
-        md.beam_x, md.beam_y = md.beam_position = [700, 500]
+        # As after a start of the server: the calibration was never read, and
+        # the zoom, at zoom 1 already, will not move
+        md.beam_position = [700, 500]
+        md.beam_x = md.beam_y = None
+        md.pixels_per_mm_x = md.pixels_per_mm_y = 0
+        md.emit = lambda *args: None
+        positions = {zoom: {"calibrationData": {
+            "pixelsPerMmY": ppm, "pixelsPerMmZ": ppm, "beamPositionX": 700, "beamPositionY": 500}}
+            for zoom, ppm in PPM.items()}
+        zoom = types.SimpleNamespace(
+            positions=positions, get_value=lambda: self.zoom, get_properties=lambda: positions[self.zoom])
+        md.get_object_by_role = {"zoom": zoom}.get
         roles = {"phi": "omega", "phiy": "xOffset", "sampx": "zOffset", "sampy": "yOffset"}
-        md.motor_hwobj_dict = self.axes = {role: Axis(self.smargon, axis) for role, axis in roles.items()}
+        self.axes = {role: Axis(self.smargon, axis) for role, axis in roles.items()}
+        md.motor_hwobj_dict = {**self.axes, "zoom": zoom}
         md.get_omega_position = self.axes["phi"].get_position
         md._zoom_member, md._zoom_at = str, lambda member: member == self.zoom
         md.emit_progress_message = lambda message: None
@@ -169,7 +181,6 @@ class Beamline:
 
     def centre(self, zoom):
         self.zoom, ppm = zoom, PPM[zoom]
-        self.md.pixels_per_mm_x = self.md.pixels_per_mm_y = ppm
         axes = [self.axes[role] for role in ("phi", "phiy", "sampy", "sampx", "sampy")]
         return self.md._px1_center(*axes, ppm, ppm, 700, 500, 0, 3, 120, "LOOP", automatic=True)
 
@@ -196,7 +207,6 @@ def mounted(beamline, right, up=0.0, deep=0.0):
 
 def lit(beamline):
     beamline.zoom = "zoom1"
-    beamline.md.pixels_per_mm_x = beamline.md.pixels_per_mm_y = PPM["zoom1"]
 
 
 @pytest.mark.parametrize(("right", "up", "deep"), MOUNTS)
