@@ -432,13 +432,16 @@ class PX1MiniDiff(GenericDiffractometer):
         zero size when it sees no loop."""
         if self.finder == "murko":
             return self.estimate_click_murko(frame, imgName=imgName, useInsideLoop=useInsideLoop)
+        self.crystal_mask = None
         if self.scan_grid:
             return self._scan_grid(frame, imgName)
         finding = loop_finder.find([frame], self.pixels_per_mm_x)[0]
-        self.crystal_mask = None
         if imgName:
             cv2.imwrite(imgName[:-4] + "_classical.jpg", loop_finder.draw(frame, finding))
-        x1, y1, x2, y2 = finding.box or (0, 0, 0, 0)
+        if finding.box is None:  # no loop: a grid of the fallback size, on the beam
+            height, width = frame.shape[:2]
+            return 0, 0, self.beam_y / height, self.beam_x / width
+        x1, y1, x2, y2 = finding.box
         return x2 - x1, y2 - y1, finding.click[1], finding.click[0]
 
     def px1_center_classical(self, X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr):
@@ -461,6 +464,11 @@ class PX1MiniDiff(GenericDiffractometer):
             names.append(name)
         for frame, name, finding in zip(frames, names, loop_finder.find(frames, self.pixels_per_mm_x)):
             cv2.imwrite(name[:-4] + "_classical.jpg", loop_finder.draw(frame, finding))
+            if finding.click == loop_finder.EMPTY_CLICK or finding.click[0] == loop_finder.RIGHT_EDGE:
+                # Out of view at this angle: its click is no place of the
+                # sample, a centring computed with it would be wrong
+                logging.getLogger("user_level_log").error("Sample lost from view during the centring")
+                raise RuntimeError("sample out of view at omega %.1f" % phi_positions[len(X)])
             X.append(finding.click[0] * frame.shape[1])
             Y.append(finding.click[1] * frame.shape[0])
             log.debug("Loop found at [%s;%s]", X[-1], Y[-1])
@@ -549,26 +557,40 @@ class PX1MiniDiff(GenericDiffractometer):
         cam, shrink = camera(), self.scan_shrink
         start, frames, times, readings = phi.get_position(), [], [], []
         phi.sync_move(start + turn, wait=False)
-        last, deadline = cam.get_image_id(), time.time() + timeout
-        while not readings or readings[-1] < start + turn - 0.5:
-            if time.time() > deadline:
-                raise RuntimeError("omega did not turn in %d s" % timeout)
-            if cam.get_image_id() == last:
-                gevent.sleep(0.002)
-                continue
-            last, before = cam.get_image_id(), phi.get_position()
-            grey = cv2.cvtColor(cam.get_rgbimage(), cv2.COLOR_RGB2GRAY)
-            frames.append(cv2.resize(grey, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA))
-            times.append(time.time())
-            readings.append((before + phi.get_position()) / 2)
-        phi.wait_ready()
+        last, deadline, still = cam.get_image_id(), time.time() + timeout, time.time()
+        try:
+            # Until omega is there, or has stopped just short of it (a
+            # reading unchanged for 0.3 s within 5° of the end)
+            while not readings or readings[-1] < start + turn - 0.5:
+                if time.time() > deadline:
+                    raise RuntimeError("omega did not turn in %d s" % timeout)
+                if readings[-1:] and readings[-1] > start + turn - 5 and time.time() - still > 0.3:
+                    break
+                if cam.get_image_id() == last:
+                    gevent.sleep(0.002)
+                    continue
+                last, before = cam.get_image_id(), phi.get_position()
+                grey = cv2.cvtColor(cam.get_rgbimage(), cv2.COLOR_RGB2GRAY)
+                frames.append(cv2.resize(grey, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA))
+                times.append(time.time())
+                readings.append((before + phi.get_position()) / 2)
+                if len(readings) < 2 or abs(readings[-1] - readings[-2]) > 0.01:
+                    still = times[-1]
+        finally:
+            phi.wait_ready()  # nothing else before omega has stopped
         times, readings = np.array(times), np.array(readings)
-        turning = (readings > start + 5) & (readings < start + turn - 5)
+        turning = (readings > start + 15) & (readings < start + turn - 15)  # off the ramps
+        if turning.sum() < 10:
+            raise RuntimeError("omega did not turn: %d frames while turning" % turning.sum())
         omegas = np.polyval(np.polyfit(times[turning], readings[turning], 1), times).clip(start, start + turn)
+        # One frame per degree: the frames before omega starts and after it
+        # stops would weigh their angle many times over
+        keep = np.unique(np.round(omegas), return_index=True)[1]
+        frames, omegas = np.array(frames)[keep], omegas[keep]
         # Compressing takes seconds: in a thread, the centring goes on
         gevent.get_hub().threadpool.spawn(
             np.savez_compressed, os.path.join(self.pictures, time.strftime("scan_%Y%m%d-%H%M%S.npz")),
-            frames=np.array(frames), omegas=omegas, pixels_per_mm=self.pixels_per_mm_x / shrink)
+            frames=frames, omegas=omegas, pixels_per_mm=self.pixels_per_mm_x / shrink)
         log.info("Scan: %d frames over %.0f° in %.1f s", len(frames), omegas[-1] - omegas[0], times[-1] - times[0])
         return sample_scan.analyse(frames, omegas, self.pixels_per_mm_x / shrink, hints=hints)
 

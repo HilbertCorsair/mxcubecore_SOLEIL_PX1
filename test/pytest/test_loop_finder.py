@@ -99,6 +99,14 @@ def test_pin_past_the_right_edge_clicks_that_edge():
         assert finding.box is None
 
 
+def test_a_pin_base_filling_the_view_clicks_the_right_edge():
+    def base(image, face_on):  # dark, over 60 % of the frame, lit around it
+        cv2.rectangle(image, (0, int(0.2 * HEIGHT)), (WIDTH, int(0.85 * HEIGHT)), 15, -1)
+
+    for finding in loop_finder.find(list(frames(base)), ZOOM1):
+        assert finding.click[0] == loop_finder.RIGHT_EDGE
+
+
 def test_loop_and_crystal_are_found():
     rgb = [cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB) for frame in frames(fine_pin)]
     findings = loop_finder.find(rgb, ZOOM2)

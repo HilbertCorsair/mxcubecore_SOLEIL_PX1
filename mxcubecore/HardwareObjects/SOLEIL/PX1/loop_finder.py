@@ -52,14 +52,18 @@ def pin_mask(grey, pixels_per_mm, k=6.0, gap=0.02, min_area=0.05**2, min_light=2
     """The pin as a 0/1 mask with the inside of the loop filled; empty if none.
 
     Args:
-        min_light: a background darker than this grey level (0-255) means the
-            light is off: nothing can be seen, the mask is empty.
+        min_light: a frame whose brightest tenth is darker than this grey
+            level (0-255) is unlit: nothing can be seen, the mask is empty.
         gap: gaps in the outline narrower than this (mm) are closed.
         min_area: the smallest pin (mm²): anything smaller is dust or noise.
         noise: the camera noise is smoothed over this many pixels.
     """
-    if np.median(grey) < min_light:
+    # Off: even the brightest tenth is dark. Lit but mostly dark: the pin's
+    # base fills the view, the pin is all of it (it runs past the right edge).
+    if np.percentile(grey[::4, ::4], 90) < min_light:
         return np.zeros(grey.shape, np.uint8)
+    if np.median(grey[::4, ::4]) < min_light:
+        return np.ones(grey.shape, np.uint8)
     blur = cv2.GaussianBlur(grey.astype(np.float32), (0, 0), noise)
     edges = cv2.magnitude(cv2.Sobel(blur, cv2.CV_32F, 1, 0), cv2.Sobel(blur, cv2.CV_32F, 0, 1))
     mask = (_off_background(blur, k) | _off_background(edges, k)).astype(np.uint8)

@@ -463,7 +463,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         # Automatic grid coordinates generation from murko analysis
         snapshot, imgName = minidiff.takePictureAnalysis()
         w, h, r, c = minidiff.estimate_click(snapshot, imgName=imgName, useInsideLoop=useInsideLoop)
-        og_h, og_w = int(os.getenv("MURKO_SIZEY")), int(os.getenv("MURKO_SIZEX"))
+        og_h, og_w = int(os.getenv("MURKO_SIZEY", snapshot.shape[0])), int(os.getenv("MURKO_SIZEX", snapshot.shape[1]))
 
         zoom_position = minidiff.zoom.get_value()
         zoom_Y, zoom_Z = minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmY'], minidiff.zoom.positions[zoom_position]['calibrationData']['pixelsPerMmZ']

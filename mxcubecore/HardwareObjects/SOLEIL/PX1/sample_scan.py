@@ -86,7 +86,8 @@ def _edges(frame, mask, size):
     blur = cv2.GaussianBlur(frame.astype(np.float32), (0, 0), 0.7)
     energy = cv2.dilate(np.abs(cv2.Laplacian(blur, cv2.CV_32F)), np.ones((size, size)))
     background = energy[::4, ::4][~mask[::4, ::4]]
-    return energy / (np.median(background) if background.size else 1) + 1e-6
+    # A background without noise (saturated, uniform) must not divide by zero
+    return energy / max(float(np.median(background)) if background.size else 1, 1e-3)
 
 
 def _sigmoid(z):
