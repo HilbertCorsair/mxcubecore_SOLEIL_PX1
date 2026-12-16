@@ -7,7 +7,6 @@ like (a fine stem, a pen-nib base, the dark support at the left), the loop is
 at its tip: the ellipse through the loop's top and bottom, where it is
 widest, and the tip. A column stays the same column at every omega, the axis
 being horizontal, so the frames of one centring agree on the loop's column.
-A crystal shows up as straight edges inside the loop.
 
 Sizes of the sample are in mm, converted with the zoom's calibration, so a
 loop is the same loop at every zoom. Only the sizes that belong to the camera
@@ -18,17 +17,6 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
-
-# Nothing found: the frame is empty, background noise on a smooth light. (A
-# frame taken without light, see unlit, tells nothing at all.) The pin is
-# then most likely still left of the view: centring on the left margin moves
-# it in. What follows is up to mxcubecore: look again, then turn omega by up
-# to 3 x 60 degrees, then unmount and go on to the next sample.
-EMPTY_CLICK = (0.0, 0.5)
-# The pin runs past the right edge: the click is on that edge, x = RIGHT_EDGE,
-# in the middle of the pin there. Centring it moves the pin half a frame left;
-# mxcubecore repeats that until the tip is in view.
-RIGHT_EDGE = 1.0
 
 
 class End(NamedTuple):
@@ -42,11 +30,9 @@ class End(NamedTuple):
 class Finding(NamedTuple):
     """Where the sample is, in fractions of the image width and height."""
 
-    click: tuple  # (x, y): the point to bring to the image centre
+    click: tuple | None  # (x, y): the loop's centre, else the pin's far end
     ellipse: tuple | None  # ((x, y), (a, b)): the loop's centre and semi-axes
     box: tuple | None  # (x1, y1, x2, y2): the ellipse's box, the grid to draw
-    sharpness: float  # variance of the Laplacian in the box: higher is sharper
-    crystal: tuple | None  # (x, y) of the straight edges inside the loop
 
 
 def _off_background(values, k):
@@ -137,28 +123,6 @@ def far_end(grey, pixels_per_mm, empty=None, contrast=0.06, noise=0.5, min_area=
     return End(tip, float(np.flatnonzero(last).mean()), False)
 
 
-def _crystal(grey, mask, centre, axes, min_edge):
-    """The middle of the long straight edges inside the ellipse, or None."""
-    height, width = grey.shape
-    inside = np.zeros_like(mask)
-    cv2.ellipse(inside, centre, axes, 0, 0, 360, 1, -1)
-    inside &= mask
-    # Only the box around the ellipse is searched
-    x0, y0 = max(0, centre[0] - axes[0]), max(0, centre[1] - axes[1])
-    box = grey[y0 : centre[1] + axes[1] + 1, x0 : centre[0] + axes[0] + 1]
-    segments = cv2.createLineSegmentDetector().detect(box)[0] if box.size else None
-    if segments is None:
-        return None
-    ends = np.rint(segments.reshape(-1, 4)).astype(int) + [x0, y0, x0, y0]
-    x_a, y_a, x_b, y_b = ends.clip(0, [width - 1, height - 1] * 2).T
-    lengths = np.hypot(x_b - x_a, y_b - y_a)
-    keep = (inside[y_a, x_a] & inside[y_b, x_b]).astype(bool) & (lengths >= min_edge)
-    if not keep.any():
-        return None
-    middles = np.array([(x_a + x_b) / 2 / width, (y_a + y_b) / 2 / height])[:, keep]
-    return tuple(np.average(middles, axis=1, weights=lengths[keep]))
-
-
 def ellipse_scores(top, bottom, tip):
     """How well the ellipse centred on each column traces the pin's outline.
 
@@ -189,7 +153,7 @@ def ellipse_scores(top, bottom, tip):
     return np.pad(scores, (0, width - tip - 1))
 
 
-def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15, shrink=4, noise=2, columns=None):
+def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, shrink=4, noise=2, columns=None):
     """Find the loop on the frames of one centring, omega turned between them.
 
     Args:
@@ -202,11 +166,8 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
         max_aspect: a loop is roughly round: no ellipse longer than this
             many times its height in the frame where it is tallest, the
             frame that sees the loop face on.
-        rim: crystal edges lie inside the loop ellipse shrunk by this
-            fraction: the rim has long edges too.
-        min_edge: the shortest crystal edge, as a fraction of the loop height.
         shrink: the loop is searched for on frames this many times smaller,
-            for speed; its sharpness and crystal are measured at full size.
+            for speed.
         noise: the camera noise is smoothed over this many pixels of images.
         columns: (first, last) column of images the loop's centre is between,
             when known from a lower zoom.
@@ -235,34 +196,26 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
     c = int(scores.argmax())
 
     findings = []
-    for grey, mask, top, bottom, tip in zip(greys, masks, tops, bottoms, tips):
+    for top, bottom, tip in zip(tops, bottoms, tips):
         if tip is None:
-            findings.append(Finding(EMPTY_CLICK, None, None, 0.0, None))
-        elif tip == width - 1:
-            findings.append(Finding((RIGHT_EDGE, (top[tip] + bottom[tip]) / 2 / height), None, None, 0.0, None))
-        elif scores[c] < fit or c >= tip or bottom[c] < top[c]:
+            findings.append(Finding(None, None, None))
+        elif tip == width - 1 or scores[c] < fit or c >= tip or bottom[c] < top[c]:
             click = (tip / width, (top[tip] + bottom[tip]) / 2 / height)
-            findings.append(Finding(click, None, None, 0.0, None))
+            findings.append(Finding(click, None, None))
         else:
             y, a, b = (top[c] + bottom[c]) / 2, tip - c, (bottom[c] - top[c]) / 2
             # The box holds all the pin over the loop's columns: a crystal
             # may stick out of the loop
             x1 = max(0, c - a)
             y1, y2 = top[x1 : tip + 1].min(), bottom[x1 : tip + 1].max()
-            # At full size: (x1, y1) to (tip, y2) is the box
-            s = shrink
-            sharpness = float(cv2.Laplacian(grey[s * y1 : s * (y2 + 1), s * x1 : s * (tip + 1)], cv2.CV_64F).var())
-            mask = cv2.resize(mask, grey.shape[::-1], interpolation=cv2.INTER_NEAREST)
-            axes = (int((1 - rim) * a * s), int((1 - rim) * b * s))
-            crystal = _crystal(grey, mask, (c * s, int(y * s)), axes, min_edge * 2 * b * s)
             centre = (c / width, y / height)
             box = (x1 / width, y1 / height, tip / width, y2 / height)
-            findings.append(Finding(centre, (centre, (a / width, b / height)), box, sharpness, crystal))
+            findings.append(Finding(centre, (centre, (a / width, b / height)), box))
     return findings
 
 
 def draw(image, finding):
-    """A BGR copy of image with the finding on it: loop box, click, crystal."""
+    """A BGR copy of image with the finding on it: loop box and click."""
     code = cv2.COLOR_GRAY2BGR if image.ndim == 2 else cv2.COLOR_RGB2BGR
     drawing = cv2.cvtColor(image, code)
     height, width = image.shape[:2]
@@ -273,9 +226,8 @@ def draw(image, finding):
     if finding.box:
         cv2.rectangle(drawing, pixel(*finding.box[:2]), pixel(*finding.box[2:]), (255, 0, 0), 2)
         cv2.ellipse(drawing, pixel(*finding.ellipse[0]), pixel(*finding.ellipse[1]), 0, 0, 360, (255, 0, 255), 2)
-    cv2.circle(drawing, pixel(*finding.click), 6, (0, 255, 255), -1)
-    if finding.crystal:
-        cv2.drawMarker(drawing, pixel(*finding.crystal), (0, 200, 0), cv2.MARKER_CROSS, 20, 2)
-    text = "sharpness %.0f" % finding.sharpness if finding.box else "no loop"
-    cv2.putText(drawing, text, (10, height - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+    if finding.click:
+        cv2.circle(drawing, pixel(*finding.click), 6, (0, 255, 255), -1)
+    if not finding.box:
+        cv2.putText(drawing, "no loop", (10, height - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     return drawing

@@ -63,13 +63,13 @@ def main(frames, out, pixels_per_mm=1269, n=None):
             murko = cv2.imread(str(path.with_stem(path.stem + "_analysis")))
             cv2.imwrite(os.path.join(out, path.name), np.hstack([murko, loop_finder.draw(image, finding)]))
             click = murko_click(murko)
-            offset = np.subtract(finding.click, click or np.nan) * image.shape[1::-1]
+            offset = np.subtract(finding.click or np.nan, click or np.nan) * image.shape[1::-1]
             distance = 1000 * np.hypot(*offset) / pixels_per_mm
-            rows.append((path.name, *(click or ("", "")), *finding.click, distance, finding.sharpness))
+            rows.append((path.name, *(click or ("", "")), *(finding.click or ("", "")), distance))
 
     rows.sort(key=lambda row: -np.nan_to_num(row[5], nan=-1))
     writer = csv.writer(sys.stdout)
-    writer.writerow(["frame", "murko_x", "murko_y", "x", "y", "distance_um", "sharpness"])
+    writer.writerow(["frame", "murko_x", "murko_y", "x", "y", "distance_um"])
     writer.writerows([round(v, 3) if isinstance(v, float) else v for v in row] for row in rows)
 
 

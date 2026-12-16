@@ -73,20 +73,20 @@ def clicks(findings):
     return np.array([pixels(finding.click) for finding in findings])
 
 
-def test_empty_frames_click_the_left_margin():
-    empty = loop_finder.Finding(loop_finder.EMPTY_CLICK, None, None, 0.0, None)
-    assert loop_finder.find(list(frames()), ZOOM2) == [empty] * 3
+NOTHING = [loop_finder.Finding(None, None, None)] * 3
+
+
+def test_empty_frames_are_nothing_found():
+    assert loop_finder.find(list(frames()), ZOOM2) == NOTHING
 
 
 def test_dark_frames_are_nothing_found():
     dark = [(frame * 0.1).astype(np.uint8) for frame in frames(fine_pin)]
-    clicks = [finding.click for finding in loop_finder.find(dark, ZOOM2)]
-    assert clicks == [loop_finder.EMPTY_CLICK] * 3
+    assert loop_finder.find(dark, ZOOM2) == NOTHING
 
 
 def test_vignetted_empty_frames_are_nothing_found():
-    clicks = [finding.click for finding in loop_finder.find(list(frames(light=VIGNETTE)), ZOOM2)]
-    assert clicks == [loop_finder.EMPTY_CLICK] * 3
+    assert loop_finder.find(list(frames(light=VIGNETTE)), ZOOM2) == NOTHING
 
 
 def test_pin_past_the_right_edge_clicks_that_edge():
@@ -94,7 +94,7 @@ def test_pin_past_the_right_edge_clicks_that_edge():
         cv2.rectangle(image, (0, 300), (WIDTH, 360), 60, -1)
 
     for finding in loop_finder.find(list(frames(long_pin)), ZOOM1):
-        assert finding.click[0] == loop_finder.RIGHT_EDGE
+        assert finding.click[0] > 0.99
         assert pixels(finding.click)[1] == pytest.approx(330, abs=10)
         assert finding.box is None
 
@@ -104,10 +104,10 @@ def test_a_pin_base_filling_the_view_clicks_the_right_edge():
         cv2.rectangle(image, (0, int(0.2 * HEIGHT)), (WIDTH, int(0.85 * HEIGHT)), 15, -1)
 
     for finding in loop_finder.find(list(frames(base)), ZOOM1):
-        assert finding.click[0] == loop_finder.RIGHT_EDGE
+        assert finding.click[0] > 0.99 and finding.box is None
 
 
-def test_loop_and_crystal_are_found():
+def test_the_loop_is_found():
     rgb = [cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB) for frame in frames(fine_pin)]
     findings = loop_finder.find(rgb, ZOOM2)
     assert np.abs(clicks(findings) - LOOP).max() < 10
@@ -117,7 +117,6 @@ def test_loop_and_crystal_are_found():
     # one pixel of the shrunk frame
     assert (x1, x2) == (pytest.approx(302, abs=8), pytest.approx(458, abs=6))
     assert (y1, y2) == (pytest.approx(197, abs=10), pytest.approx(315, abs=10))
-    assert np.hypot(*(pixels(face_on.crystal) - CRYSTAL)) < 8
 
 
 @pytest.mark.parametrize("stem", [18, 150], ids=["fine stem", "stem wider than the loop"])
@@ -130,10 +129,9 @@ def test_loop_at_the_tip_whatever_the_stem(stem):
     assert np.abs(x - LOOP[0]).max() < 10
 
 
-def test_out_of_focus_loop_is_found_but_less_sharp():
-    sharp, blurred = (loop_finder.find(list(frames(fine_pin, blur)), ZOOM2)[0] for blur in (0, 6))
+def test_out_of_focus_loop_is_found():
+    blurred = loop_finder.find(list(frames(fine_pin, 6)), ZOOM2)[0]
     assert np.hypot(*(pixels(blurred.click) - LOOP)) < 15
-    assert blurred.sharpness < sharp.sharpness / 2
 
 
 def test_zoom1_nib_pin_clicks_its_tip_loop():
