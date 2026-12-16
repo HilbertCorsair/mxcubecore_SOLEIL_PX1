@@ -175,6 +175,8 @@ def test_a_pin_far_out_of_focus_shows_against_the_empty_view():
     assert loop_finder.far_end(nothing, 658 / 4) is None
     end = loop_finder.far_end(frames[14], 658 / 4, empty)
     assert not end.cut and (end.x, end.y) == (pytest.approx(155, abs=20), pytest.approx(124, abs=8))
+    empty[100:150, 200:] = 60  # the pin was there for most of the turn
+    assert loop_finder.far_end(nothing, 658 / 4, empty) is None
 
 
 @pytest.mark.parametrize(("box", "cut"), [

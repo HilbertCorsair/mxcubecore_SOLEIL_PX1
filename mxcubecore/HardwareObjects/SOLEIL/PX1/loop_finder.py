@@ -111,15 +111,16 @@ def far_end(grey, pixels_per_mm, empty=None, contrast=0.06, noise=0.5, min_area=
 
     pin_mask tells the pin from the view's own statistics: it misses one far
     out of focus, which a pin far from the axis is. With empty (empty_view),
-    what differs from it by more than contrast is the pin too.
+    what is darker than it by more than contrast is the pin too.
     """
     mask = pin_mask(grey, pixels_per_mm, noise=noise)
     height, width = grey.shape
     if empty is not None:
         blur = cv2.GaussianBlur(grey.astype(np.float32), (0, 0), 1)
-        # The lamp's level: the pin only darkens, the brighter part is free
+        # The lamp's level: the pin only darkens, the brighter part is free.
+        # What is brighter than empty is where the pin was during the turn
         level = np.percentile(blur[::4, ::4] / np.maximum(empty[::4, ::4], 1), 80)
-        differs = np.abs(blur - level * empty) > np.maximum(contrast * empty, 4)
+        differs = level * empty - blur > np.maximum(contrast * empty, 4)
         _, labels, stats, _ = cv2.connectedComponentsWithStats(differs.astype(np.uint8))
         large = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= min_area * pixels_per_mm**2)
         mask = mask | np.isin(labels, 1 + large)

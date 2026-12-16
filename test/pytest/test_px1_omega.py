@@ -237,6 +237,30 @@ def test_a_camera_late_on_omega_does_not_lose_the_sample(beamline, lag):
     assert np.abs(beamline.off_beam(sample.CRYSTAL)).max() < 0.03
 
 
+@pytest.mark.parametrize("speed", [90, 180])
+@pytest.mark.parametrize("fps", [8, 12, 16, 25])
+def test_a_slow_camera_does_not_lose_the_sample(beamline, monkeypatch, fps, speed):
+    monkeypatch.setitem(globals(), "SPEED", speed)
+    beamline.get_image_id = lambda: int(time.time() * fps)
+    mounted(beamline, 2.5, 1.1, 1.1)
+    lit(beamline)
+    beamline.md.position()
+    assert np.abs(beamline.off_beam(TIP)).max() < 0.1
+
+
+def test_a_thick_stem_is_followed_after_a_search(beamline):
+    half, end = int(0.3 * sample.PPM), int(sample.LOOP_X - 0.5 * sample.PPM)
+    beamline.frames = [frame.copy() for frame in beamline.frames]
+    for frame in beamline.frames:
+        frame[int(sample.AXIS) - half : int(sample.AXIS) + half, :end] = 50
+    mounted(beamline, 2.4, 1.35, 0)
+    lit(beamline)
+    beamline.smargon.start = beamline.smargon.target = 0.0
+    beamline.md.position()
+    assert len(beamline.smargon.turns) > 1  # it was searched for
+    assert np.abs(beamline.off_beam(TIP)).max() < 0.1
+
+
 def test_a_dark_view_is_lit_again_and_never_taken_for_an_empty_one(beamline):
     lit(beamline)
     light, beamline.light = beamline.light, beamline.light * 0.04

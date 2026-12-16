@@ -199,8 +199,10 @@ def analyse(frames, omegas, pixels_per_mm, crystals=True, known=None, step=4, de
     u, v = offsets[1:, np.searchsorted(full, c)]
     if not ellipses and not known:
         return Scan("loop", (c, u, v), axis, end, None, None)
-    height = np.pad(bottoms[:, c] - tops[:, c], 3, mode="wrap")  # a turn: round
-    face = int(np.convolve(height, np.ones(7), "valid").argmax())
+    # Face on it is the tallest, on a frame that sees all of it uncut
+    uncut = whole[:, max(0, c - a) : c + a // 2].mean(axis=1)
+    height = np.pad((bottoms[:, c] - tops[:, c]) * whole[:, c], 3, mode="wrap")  # a turn: round
+    face = int((np.convolve(height, np.ones(7), "valid") * (uncut == uncut.max())).argmax())
     turns = round((omegas[-1] - omegas[face]) / 180)  # the face-on angle nearest the end
     grid_omega = omegas[face] + 180 * turns
     tip = int(np.flatnonzero(masks[face].any(axis=0))[-1])

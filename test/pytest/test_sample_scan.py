@@ -175,6 +175,16 @@ def test_the_loop_of_zoom1_is_looked_for_where_it_was(one_crystal):
     assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)
 
 
+@pytest.mark.parametrize("cut", [2, 3, 6])
+def test_frames_cut_by_the_border_do_not_make_the_loop_face_on(one_crystal, cut):
+    images, around = [image.copy() for image in one_crystal], np.s_[: int(AXIS), LOOP_X - 6 : LOOP_X + 6]
+    for i in range(40, 40 + 4 * cut, 4):
+        images[i][around] = 60
+    clean, scan = (sample_scan.analyse(f, OMEGAS, PPM, crystals=False) for f in (one_crystal, images))
+    assert abs((scan.omega - clean.omega + 90) % 180 - 90) <= 8
+    assert scan.box == pytest.approx(clean.box, abs=0.02)
+
+
 def test_bad_frames_are_left_out(one_crystal):
     bad = list(one_crystal)
     for i in range(0, 360, 20):  # a frame in five of those used, and dark ones

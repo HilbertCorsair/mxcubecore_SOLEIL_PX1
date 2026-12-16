@@ -580,8 +580,9 @@ class PX1MiniDiff(GenericDiffractometer):
                     return
             way = -self.last_way
             for _ in range(4):
-                seen = self._watch(self._turn(way * 90))
-                if len(seen) < 3:  # a glare, at most
+                turn = self._turn(way * 90)
+                seen = self._watch(turn)
+                if len(seen) < min(3, len(turn.frames) / 10):  # a glare, at most
                     continue
                 end, omega = min(seen, key=lambda sighting: abs(sighting[0].y - self.beam_y))
                 log.info("[UC] search: seen on %d frames, best at omega %.0f: %s", len(seen), omega, end)
@@ -594,14 +595,15 @@ class PX1MiniDiff(GenericDiffractometer):
     def _follow(self, moves=7, tolerance=0.05):
         """Bring the tip to the beam at this omega, by translations. Where the
         pin leaves the view, that point goes to the beam: half a view at most
-        each time, until the tip shows."""
+        each time, until the tip shows. Returns where it is: (x, y, omega)."""
         for _ in range(moves):
             end = self._look()
             if end is None:
                 raise RuntimeError("the pin went out of view")
+            seen = (end.x, end.y, self.get_omega_position())
             if not end.cut and self._off_beam(end) < tolerance:
-                return
-            self._place(self._centred([(end.x, end.y, self.get_omega_position())]))
+                return seen
+            self._place(self._centred([seen]))
         raise RuntimeError("the tip is not on the beam after %d moves" % moves)
 
     def _off_beam(self, end):
@@ -621,16 +623,21 @@ class PX1MiniDiff(GenericDiffractometer):
         self.update_zoom_calibration()  # read only when the zoom moves
         try:
             with self.smargon.procedure("positioning"):
-                for _ in range(2):
+                for _ in range(3):
                     if self._look() is None:
                         if not self._zoom_at(self._zoom_member("zoom1")):
                             raise RuntimeError("no sample in view")
                         self._search()
-                    self._follow()
+                    tips = [self._follow()]
                     seen = self._watch(self._turn(-self.last_way * 90))
-                    tips = [(end.x, end.y, omega) for end, omega in seen if not end.cut]
-                    if tips:
-                        self._place(self._centred(tips))
+                    # The tip standing still at both ends of the turn gives its
+                    # depth; out of view at the end, the frames on the way do
+                    end = self._look()
+                    if end and not end.cut:
+                        tips.append((end.x, end.y, self.get_omega_position()))
+                    else:
+                        tips += [(end.x, end.y, omega) for end, omega in seen if not end.cut]
+                    self._place(self._centred(tips))
                     end = self._look()
                     if end and not end.cut and self._off_beam(end) < tolerance:
                         self.placed = self._at()
@@ -718,9 +725,13 @@ class PX1MiniDiff(GenericDiffractometer):
             phi.wait_ready()  # nothing else before omega has stopped
         times, turned = np.array(times), np.array(turned)
         turning = (turned > 15) & (turned < full - 15)  # off the ramps
-        if turning.sum() < 10:
+        if turning.sum() >= max(3, full / 36):
+            turned = np.polyval(np.polyfit(times[turning], turned[turning], 1), times)
+        elif full >= 360:
             raise RuntimeError("omega did not turn: %d frames while turning" % turning.sum())
-        turned = np.polyval(np.polyfit(times[turning], turned[turning], 1), times).clip(0, full)
+        else:  # a slow camera: the omega read is good enough for a quarter turn
+            log.warning("[UC] turn: only %d frames while turning", turning.sum())
+        turned = turned.clip(0, full)
         # One frame per degree: the frames before omega starts and after it
         # stops would weigh their angle many times over
         keep = np.unique(np.round(turned), return_index=True)[1]
