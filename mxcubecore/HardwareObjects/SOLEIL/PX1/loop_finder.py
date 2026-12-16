@@ -19,7 +19,8 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-# Nothing found: the frame is empty, or too dark to see anything. The pin is
+# Nothing found: the frame is empty, background noise on a smooth light. (A
+# frame taken without light, see unlit, tells nothing at all.) The pin is
 # then most likely still left of the view: centring on the left margin moves
 # it in. What follows is up to mxcubecore: look again, then turn omega by up
 # to 3 x 60 degrees, then unmount and go on to the next sample.
@@ -28,6 +29,14 @@ EMPTY_CLICK = (0.0, 0.5)
 # in the middle of the pin there. Centring it moves the pin half a frame left;
 # mxcubecore repeats that until the tip is in view.
 RIGHT_EDGE = 1.0
+
+
+class End(NamedTuple):
+    """The far end of the pin in a view, in pixels of the frame."""
+
+    x: float
+    y: float
+    cut: bool  # the pin leaves the view there: not its tip
 
 
 class Finding(NamedTuple):
@@ -48,19 +57,26 @@ def _off_background(values, k):
     return np.abs(values - median) > k * spread
 
 
+def unlit(grey, min_light=25):
+    """The light is off: no part of the view is bright. A dark view with a
+    bright part is the pin: its support, or its thick stem, fills the view."""
+    tenth, hundredth = np.percentile(grey[::4, ::4], [90, 99])
+    return tenth < min_light and hundredth < 2 * min_light
+
+
 def pin_mask(grey, pixels_per_mm, k=6.0, gap=0.02, min_area=0.05**2, min_light=25, noise=2):
     """The pin as a 0/1 mask with the inside of the loop filled; empty if none.
 
     Args:
-        min_light: a frame whose brightest tenth is darker than this grey
-            level (0-255) is unlit: nothing can be seen, the mask is empty.
+        min_light: the grey level (0-255) under which a frame is dark: unlit,
+            the mask is empty; lit, the pin's base fills the view.
         gap: gaps in the outline narrower than this (mm) are closed.
         min_area: the smallest pin (mm²): anything smaller is dust or noise.
         noise: the camera noise is smoothed over this many pixels.
     """
-    # Off: even the brightest tenth is dark. Lit but mostly dark: the pin's
-    # base fills the view, the pin is all of it (it runs past the right edge).
-    if np.percentile(grey[::4, ::4], 90) < min_light:
+    # Lit but mostly dark: the pin is all of the view (it runs past the right
+    # edge).
+    if unlit(grey, min_light):
         return np.zeros(grey.shape, np.uint8)
     if np.median(grey[::4, ::4]) < min_light:
         return np.ones(grey.shape, np.uint8)
@@ -78,6 +94,46 @@ def pin_mask(grey, pixels_per_mm, k=6.0, gap=0.02, min_area=0.05**2, min_light=2
     outside = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     cv2.floodFill(outside, None, (0, 0), 1)
     return mask | (1 - outside[1:-1, 1:-1])
+
+
+def empty_view(frames):
+    """The view without the pin, from the frames of a turn of omega.
+
+    Only the pin moves, and it is darker than the light behind it: nearly the
+    brightest each pixel gets is the background, with its vignetting.
+    """
+    some = np.asarray(frames)[:: max(1, len(frames) // 30)]
+    return cv2.GaussianBlur(np.percentile(some, 90, axis=0).astype(np.float32), (0, 0), 1)
+
+
+def far_end(grey, pixels_per_mm, empty=None, contrast=0.06, noise=0.5, min_area=0.05**2):
+    """The End of the pin in a view, None when no pin is seen.
+
+    pin_mask tells the pin from the view's own statistics: it misses one far
+    out of focus, which a pin far from the axis is. With empty (empty_view),
+    what differs from it by more than contrast is the pin too.
+    """
+    mask = pin_mask(grey, pixels_per_mm, noise=noise)
+    height, width = grey.shape
+    if empty is not None:
+        blur = cv2.GaussianBlur(grey.astype(np.float32), (0, 0), 1)
+        # The lamp's level: the pin only darkens, the brighter part is free
+        level = np.percentile(blur[::4, ::4] / np.maximum(empty[::4, ::4], 1), 80)
+        differs = np.abs(blur - level * empty) > np.maximum(contrast * empty, 4)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(differs.astype(np.uint8))
+        large = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= min_area * pixels_per_mm**2)
+        mask = mask | np.isin(labels, 1 + large)
+    columns = np.flatnonzero(mask.any(axis=0))
+    if not columns.size:
+        return None
+    tip, near = columns[-1], int(0.05 * pixels_per_mm)
+    if tip == width - 1:
+        return End(tip, float(np.flatnonzero(mask[:, tip]).mean()), True)
+    last = mask[:, max(0, tip - near) : tip + 1].any(axis=1)
+    for row in (0, height - 1):  # leaves by the top or the bottom
+        if last[row]:
+            return End(tip, row, True)
+    return End(tip, float(np.flatnonzero(last).mean()), False)
 
 
 def _crystal(grey, mask, centre, axes, min_edge):
@@ -132,7 +188,7 @@ def ellipse_scores(top, bottom, tip):
     return np.pad(scores, (0, width - tip - 1))
 
 
-def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15, shrink=4, noise=2):
+def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15, shrink=4, noise=2, columns=None):
     """Find the loop on the frames of one centring, omega turned between them.
 
     Args:
@@ -151,6 +207,8 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
         shrink: the loop is searched for on frames this many times smaller,
             for speed; its sharpness and crystal are measured at full size.
         noise: the camera noise is smoothed over this many pixels of images.
+        columns: (first, last) column of images the loop's centre is between,
+            when known from a lower zoom.
 
     Returns:
         One Finding per frame. The loop's column is the same on all of them.
@@ -170,6 +228,9 @@ def find(images, pixels_per_mm, fit=0.7, max_aspect=3.0, rim=0.4, min_edge=0.15,
     if seen:
         tallest = np.max([bottoms[i] - tops[i] for i in seen], axis=0)
         scores[max(tips[i] for i in seen) - np.arange(width) > max_aspect * tallest / 2] = 0
+    if columns:
+        u = np.arange(width) * shrink
+        scores[(u < columns[0]) | (u > columns[1])] = 0
     c = int(scores.argmax())
 
     findings = []

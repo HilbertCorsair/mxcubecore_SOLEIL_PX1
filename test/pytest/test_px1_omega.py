@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import types
+from contextlib import contextmanager
 
 import cv2
 import gevent
@@ -32,7 +33,7 @@ from mxcubecore.HardwareObjects.SOLEIL.PX1.px1_wait import nearest
 
 WIDTH, HEIGHT = 1360, 1024
 PPM = {"zoom1": 658.0, "zoom2": 1269.0}
-SPEED = 360  # degrees per second
+SPEED = 180  # degrees per second
 
 
 @pytest.mark.parametrize("angle, current, expected", [(-40, 680, 680), (0, 1040, 1080), (200, -40, -160), (-40, 100, -40)])
@@ -45,6 +46,7 @@ class Smargon:
 
     def __init__(self):
         self.at = {"xOffset": 0.0, "yOffset": 0.0, "zOffset": 0.0}
+        self.held = {}  # axis: the lowest it gets to
         self.start, self.target, self.t0 = -40.0, -40.0, 0.0
         self.turns, self.translations = [], []
 
@@ -52,7 +54,7 @@ class Smargon:
         if axis != "omega":
             return self.at[axis]
         way = self.target - self.start
-        done = min(abs(way), (time.time() - self.t0) * SPEED)
+        done = min(abs(way), max(0, time.time() - self.t0) * SPEED)
         return self.start + math.copysign(done, way)
 
     def move_motors(self, targets, wait=False):
@@ -63,10 +65,14 @@ class Smargon:
             self.turns.append(omega - self.target)
         if targets:
             self.translations.append(len(self.turns))
-        self.at.update(targets)
+        self.at.update({axis: max(value, self.held.get(axis, value)) for axis, value in targets.items()})
         self.start, self.target, self.t0 = self.target, omega, time.time()
         if wait:
             self.wait_settled()
+
+    @contextmanager
+    def procedure(self, name):
+        yield self
 
     def move_motors_relative(self, deltas, wait=False):
         self.move_motors({axis: self.at[axis] + delta for axis, delta in deltas.items()}, wait)
@@ -86,7 +92,7 @@ class Axis:
         return self.smargon.get_position(self.motor_name)
 
     def get_limits(self):
-        return None
+        return -20, 20
 
     def sync_move(self, position, wait=True):
         self.smargon.move_motors({self.motor_name: position}, wait)
@@ -100,10 +106,15 @@ class Beamline:
 
     def __init__(self, frames, monkeypatch, tmp_path):
         self.frames, self.zoom, self.smargon = frames, "zoom1", Smargon()
-        self.empty = np.random.default_rng(0).normal(180, 2, (HEIGHT, WIDTH)).astype(np.uint8)
+        # Rendered 4 times smaller, for speed. Brighter in the middle
+        y, x = np.mgrid[-1 : 1 : HEIGHT // 4 * 1j, -1 : 1 : WIDTH // 4 * 1j]
+        self.light = (190 * np.exp(-0.5 * (x**2 + y**2))).astype(np.float32)
+        self.noise = np.random.default_rng(0).normal(0, 1, y.shape).astype(np.float32)
+        self.pin, self.lag = True, 0  # lag, s: the camera's
         self.drift = lambda: 0  # camera pixels the sample is still off by
         self.md = md = minidiff.PX1MiniDiff.__new__(minidiff.PX1MiniDiff)
         md.smargon, md.finder, md.pictures, md.scan = self.smargon, "classical", str(tmp_path), None
+        md.light_arm = types.SimpleNamespace(_adjust_light_level=lambda: None)
         md.beam_x, md.beam_y = md.beam_position = [700, 500]
         roles = {"phi": "omega", "phiy": "xOffset", "sampx": "zOffset", "sampy": "yOffset"}
         md.motor_hwobj_dict = self.axes = {role: Axis(self.smargon, axis) for role, axis in roles.items()}
@@ -127,12 +138,26 @@ class Beamline:
                 scale * (y - sample.AXIS) + 500 - across * ppm)
 
     def get_rgbimage(self):
-        (x0, y0), (x1, _) = self.see(0, 0), self.see(1, 0)
-        to_camera = np.float32([[x1 - x0, 0, x0], [0, x1 - x0, y0]])
-        frame = self.frames[round(self.smargon.get_position("omega") - 7) % 360]
-        seen = cv2.warpAffine(frame, to_camera, (WIDTH, HEIGHT), self.empty.copy(), borderMode=cv2.BORDER_TRANSPARENT)
-        left = min(max(int(x0) + 2, 0), WIDTH - 1)  # the stem goes on to the left
-        seen[:, :left] = cv2.blur(seen[:, left : left + 1], (1, 5))
+        seen = self.light + self.noise
+        if self.pin:
+            t0 = self.smargon.t0
+            self.smargon.t0 += self.lag  # omega as it was then
+            omega = self.smargon.get_position("omega")
+            (x0, y0), (x1, _) = self.see(0, 0), self.see(1, 0)
+            scale, left = (x1 - x0) / 4, 2000  # the stem goes on to the left
+            frame = self.frames[round(omega - 7) % 360]
+            frame = cv2.copyMakeBorder(frame, 0, 0, left, 0, cv2.BORDER_REPLICATE)
+            to_camera = np.float32([[scale, 0, (x0 - 1.5) / 4 - left * scale], [0, scale, (y0 - 1.5) / 4]])
+            through = cv2.warpAffine(
+                frame, to_camera, seen.shape[::-1], borderValue=180) / np.float32(180)
+            # Out of focus as it is far from the axis
+            at, w = self.smargon.at, math.radians(omega)
+            depth = abs(math.cos(w) * at["zOffset"] - math.sin(w) * at["yOffset"])
+            if depth > 0.05:
+                through = cv2.GaussianBlur(through, (0, 0), 5 * depth * PPM[self.zoom] / 658)
+            seen = self.light * through + self.noise
+            self.smargon.t0 = t0
+        seen = cv2.resize(seen.clip(0, 255).astype(np.uint8), (WIDTH, HEIGHT), interpolation=cv2.INTER_NEAREST)
         return cv2.cvtColor(seen, cv2.COLOR_GRAY2RGB)
 
     def off_beam(self, point):
@@ -159,16 +184,94 @@ def beamline(frames, monkeypatch, tmp_path):
     return Beamline(frames, monkeypatch, tmp_path)
 
 
-def test_two_scans_centre_the_crystal_and_nothing_else_turns(beamline):
+TIP = (sample.LOOP_X + 35, 0)
+# (right, up, deep), mm
+MOUNTS = [(0, 0, 0.5), (0, 0.9, 0.9), (0, 1.1, -1.1), (1.2, -1.2, 0.3), (2.5, 1.1, 1.1), (4.5, 0, 0.3),
+          (-1.3, 0.9, 0.9), (-2.2, 0, 0), (-2.2, 1.1, -1.1)]
+
+
+def mounted(beamline, right, up=0.0, deep=0.0):
+    beamline.smargon.at.update(xOffset=right, yOffset=up, zOffset=deep)
+
+
+def lit(beamline):
+    beamline.zoom = "zoom1"
+    beamline.md.pixels_per_mm_x = beamline.md.pixels_per_mm_y = PPM["zoom1"]
+
+
+@pytest.mark.parametrize(("right", "up", "deep"), MOUNTS)
+def test_a_sample_mounted_anywhere_ends_centred(beamline, right, up, deep):
+    mounted(beamline, right, up, deep)
+    lit(beamline)
+    beamline.md.position()
+    assert np.abs(beamline.off_beam(TIP)).max() < 0.1
+    beamline.axes["phi"].sync_move(beamline.smargon.target + 90)  # at any omega
+    assert np.abs(beamline.off_beam(TIP)).max() < 0.1
     assert beamline.centre("zoom1")
-    assert beamline.smargon.turns == [360]
     assert np.abs(beamline.off_beam((sample.LOOP_X, 0))).max() < 0.04
     assert beamline.centre("zoom2")
-    assert beamline.smargon.turns[:2] == [360, -360]
-    assert len(beamline.smargon.turns) == 3 and abs(beamline.smargon.turns[2]) <= 91
-    assert (beamline.smargon.target - 330) % 180 == pytest.approx(0, abs=6) or (
-        beamline.smargon.target - 330) % 180 == pytest.approx(180, abs=6)  # the loop face on
+    assert beamline.md.scan[0].kind == "crystal"
     assert np.abs(beamline.off_beam(sample.CRYSTAL)).max() < 0.015
+    # No scan went the same way as the one before
+    assert [turn for turn in beamline.smargon.turns if abs(turn) == 360] in ([360, -360], [-360, 360])
+
+
+@pytest.mark.parametrize("lag", [0.05, 0.1])
+def test_a_camera_late_on_omega_does_not_lose_the_sample(beamline, lag):
+    beamline.lag = lag  # 9° and 18° late while omega turns
+    mounted(beamline, 2.5, 0.9, 0.9)
+    lit(beamline)
+    beamline.md.position()
+    assert beamline.centre("zoom1")
+    assert beamline.centre("zoom2")
+    assert np.abs(beamline.off_beam(sample.CRYSTAL)).max() < 0.03
+
+
+def test_a_dark_view_is_lit_again_and_never_taken_for_an_empty_one(beamline):
+    lit(beamline)
+    light, beamline.light = beamline.light, beamline.light * 0.04
+    with pytest.raises(minidiff.DarkView) as error:
+        beamline.md.position()
+    assert error.value.abort_queue
+    assert not beamline.smargon.turns and not beamline.smargon.translations
+    beamline.md.light_arm._adjust_light_level = lambda: setattr(beamline, "light", light)
+    beamline.md.position()
+    assert np.abs(beamline.off_beam(TIP)).max() < 0.1
+
+
+def test_a_good_mount_takes_a_quarter_turn_and_two_scans(beamline):
+    lit(beamline)
+    beamline.md.position()
+    assert beamline.smargon.turns == [-90]
+    beamline.centre("zoom1")
+    assert beamline.smargon.turns == [-90, 360]
+    beamline.centre("zoom2")
+    assert beamline.smargon.turns[:3] == [-90, 360, -360]
+    assert len(beamline.smargon.turns) == 4 and abs(beamline.smargon.turns[3]) <= 91
+    assert abs((beamline.smargon.target - 330 + 90) % 180 - 90) <= 6  # the loop face on
+
+
+def test_an_empty_goniometer_is_given_up(beamline):
+    beamline.pin = False
+    lit(beamline)
+    with pytest.raises(RuntimeError, match="no sample"):
+        beamline.md.position()
+    assert beamline.smargon.turns == [-90] * 4 + [90] * 4 + [-90] * 4
+    assert beamline.smargon.translations == [4, 8]
+    assert beamline.smargon.at["xOffset"] == pytest.approx(2 * 700 / 658, abs=0.01)
+
+
+def test_an_axis_at_its_limit_or_stuck_is_told(beamline):
+    mounted(beamline, 4.5)
+    lit(beamline)
+    beamline.axes["phiy"].get_limits = lambda: (2, 20)
+    with pytest.raises(RuntimeError, match="phiy would go to .* limits"):
+        beamline.md.position()
+    assert beamline.smargon.at["xOffset"] > 2
+    del beamline.axes["phiy"].get_limits
+    beamline.smargon.held = {"xOffset": 1.5}
+    with pytest.raises(RuntimeError, match="phiy stopped at 1.500"):
+        beamline.md.position()
 
 
 def test_the_report_pictures_come_from_the_scan(beamline):
@@ -183,14 +286,6 @@ def test_the_report_pictures_come_from_the_scan(beamline):
         assert np.corrcoef(picture[box].ravel(), live[box].ravel())[0, 1] > 0.9
 
 
-def test_a_pin_past_the_right_edge_is_only_translated_before_the_scan(beamline):
-    beamline.smargon.at["xOffset"] = 1.2  # the loop is out of view on the right
-    assert beamline.centre("zoom1")
-    assert beamline.smargon.translations[:2] == [0, 0]  # before any turn
-    assert beamline.smargon.turns == [360]
-    assert np.abs(beamline.off_beam((sample.LOOP_X, 0))).max() < 0.04
-
-
 def test_nothing_is_sent_while_the_pin_still_moves(beamline):
     arrival = time.time() + 1
     beamline.drift = lambda: -400 * max(0, arrival - time.time())
@@ -200,29 +295,42 @@ def test_nothing_is_sent_while_the_pin_still_moves(beamline):
     assert sent[0] > arrival - 0.1
 
 
-def test_a_failed_scan_at_zoom1_is_made_again_a_quarter_turn_further(beamline):
-    scan, calls = beamline.md._scan, []
+def test_a_failed_scan_at_zoom1_is_made_again_the_other_way(beamline, monkeypatch):
+    analyse, calls = minidiff.sample_scan.analyse, []
 
-    def fails_once(phi, turn, crystals):
-        calls.append(turn)
+    def fails_once(*args, **kwargs):
+        calls.append(1)
         if len(calls) == 1:
             raise ValueError("the loop is not in view all along the turn")
-        return scan(phi, turn, crystals)
+        return analyse(*args, **kwargs)
 
-    beamline.md._scan = fails_once
+    monkeypatch.setattr(minidiff.sample_scan, "analyse", fails_once)
     assert beamline.centre("zoom1")
-    assert calls == [360, -360] and beamline.smargon.turns == [90, -360]
-    beamline.md._scan = lambda *args: 1 / 0
-    assert beamline.centre("zoom1") is None  # fails: the sample is unmounted
+    assert beamline.smargon.turns == [-90, 360, -90, 360]
+    monkeypatch.setattr(minidiff.sample_scan, "analyse", lambda *args, **kwargs: 1 / 0)
+    assert beamline.centre("zoom1") is None
 
 
-def test_a_failed_scan_at_zoom2_leaves_the_loop_in_view_on_the_beam(beamline):
+def test_a_failed_scan_at_zoom2_takes_the_loop_of_zoom1(beamline, monkeypatch):
     beamline.centre("zoom1")
-    beamline.md._scan = lambda *args: 1 / 0
+    monkeypatch.setattr(minidiff.sample_scan, "analyse", lambda *args, **kwargs: 1 / 0)
     assert beamline.centre("zoom2")
-    assert beamline.smargon.turns == [360]
+    assert np.abs(beamline.off_beam((sample.LOOP_X, 0))).max() < 0.04
+    assert abs((beamline.smargon.target - 330 + 90) % 180 - 90) <= 10  # face on
     width, height, y, x = beamline.md.estimate_click(beamline.get_rgbimage())
-    assert 0.1 < width < 0.4 and (x * WIDTH, y * HEIGHT) == pytest.approx((700, 500), abs=15)
+    assert 0.15 < width < 0.35 and (x * WIDTH, y * HEIGHT) == pytest.approx((700, 500), abs=40)
+
+
+def test_both_scans_failed_is_a_failed_centring(beamline, monkeypatch):
+    monkeypatch.setattr(minidiff.sample_scan, "analyse", lambda *args, **kwargs: 1 / 0)
+    assert beamline.centre("zoom1") is None
+    assert beamline.centre("zoom2") is None
+
+
+def test_a_sample_lost_after_zoom1_is_not_centred(beamline):
+    beamline.centre("zoom1")
+    beamline.pin = False
+    assert beamline.centre("zoom2") is None
 
 
 def test_drawing_and_scanning_the_grid_do_not_turn_omega():

@@ -156,3 +156,40 @@ def test_a_centring_takes_less_than_a_tenth_of_a_second():
     start = time.perf_counter()
     loop_finder.find(camera, ZOOM2)
     assert time.perf_counter() - start < 0.1
+
+
+def test_a_pin_far_out_of_focus_shows_against_the_empty_view():
+    """Seen on the beamline's frames: vignetting hides a blurred pin."""
+    rng = np.random.default_rng(4)
+    y, x = np.mgrid[-1:1:256j, -1:1:340j]
+    light = 190 * np.exp(-1.2 * (x**2 + y**2))
+    frames = []
+    for row in range(40, 220, 6):  # it moves as omega turns
+        through = np.ones((256, 340), np.float32)
+        through[row - 8 : row + 8, :150] = 0.5
+        through = cv2.GaussianBlur(through, (0, 0), 14)
+        frames.append((light * through + rng.normal(0, 1, light.shape)).clip(0, 255).astype(np.uint8))
+    nothing = (light + rng.normal(0, 1, light.shape)).astype(np.uint8)
+    empty = loop_finder.empty_view(frames)
+    assert loop_finder.far_end(nothing, 658 / 4, empty) is None
+    assert loop_finder.far_end(nothing, 658 / 4) is None
+    end = loop_finder.far_end(frames[14], 658 / 4, empty)
+    assert not end.cut and (end.x, end.y) == (pytest.approx(155, abs=20), pytest.approx(124, abs=8))
+
+
+@pytest.mark.parametrize(("box", "cut"), [
+    ((120, 136, 0, 340), True), ((0, 60, 180, 200), True), ((200, 256, 180, 200), True), ((120, 136, 0, 200), False)])
+def test_the_far_end_tells_a_tip_from_a_pin_leaving_the_view(box, cut):
+    y0, y1, x0, x1 = box
+    grey = np.random.default_rng(5).normal(180, 2, (256, 340))
+    grey[y0:y1, x0:x1] = 40
+    end = loop_finder.far_end(grey.astype(np.uint8), 658 / 4)
+    assert end.cut == cut and end.x == pytest.approx(x1 - 1, abs=4)
+
+
+def test_a_base_filling_the_view_is_not_a_light_turned_off():
+    grey = np.full((256, 340), 12, np.uint8)
+    assert loop_finder.unlit(grey) and loop_finder.far_end(grey, 658 / 4) is None
+    grey[:30, 300:] = 170  # a bright corner is left
+    assert not loop_finder.unlit(grey)
+    assert loop_finder.far_end(grey, 658 / 4).cut

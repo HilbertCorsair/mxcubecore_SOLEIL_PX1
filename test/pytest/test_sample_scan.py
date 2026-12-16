@@ -160,11 +160,46 @@ def zoom1(images):
     return [cv2.warpAffine(image, to_zoom1, (WIDTH, HEIGHT), borderMode=cv2.BORDER_REPLICATE) for image in images]
 
 
-def test_at_zoom1_the_loop_is_the_target_where_the_turn_ends(one_crystal):
+def test_at_zoom1_the_loop_is_the_target_with_its_box(one_crystal):
     scan = sample_scan.analyse(zoom1(one_crystal), OMEGAS, 658 / 4, crystals=False)
-    assert (scan.kind, scan.omega, scan.box) == ("loop", OMEGAS[-1], None)
+    assert scan.kind == "loop"
+    assert abs((scan.omega - 330 + 90) % 180 - 90) <= 10  # face on
+    assert 70 <= (scan.box[2] - scan.box[0]) * PPM <= 90  # a loop of 70
     assert scan.target[0] == pytest.approx(60 + LOOP_X * 658 / 1269, abs=6)
     assert np.array(scan.target[1:]) == pytest.approx(OFFSET * 658 / 1269, abs=2)
+
+
+def test_the_loop_of_zoom1_is_looked_for_where_it_was(one_crystal):
+    scan = sample_scan.analyse(one_crystal, OMEGAS, PPM, known=(LOOP_X + 10, 40))
+    assert scan.kind == "crystal"
+    assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)
+
+
+def test_bad_frames_are_left_out(one_crystal):
+    bad = list(one_crystal)
+    for i in range(0, 360, 20):  # a frame in five of those used, and dark ones
+        bad[i] = np.full_like(bad[i], 180 if i % 40 else 5)
+    for i in range(0, 360, 40):
+        bad[i] = one_crystal[i]
+    scan = sample_scan.analyse(bad, OMEGAS, PPM)
+    assert scan.kind == "crystal"
+    assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)
+
+
+@pytest.mark.parametrize("omegas", [[30], [30, 75], list(range(0, 40, 2)), list(range(360))])
+def test_the_goniometer_position_from_sightings(omegas):
+    at, beam, ppm = {"phiy": 1.0, "sampx": 0.2, "sampy": -0.3}, (680, 512), 658.0
+    du, dv = 0.4, -0.6  # what sampy and sampx are short of
+    w = np.radians(omegas)
+    y = beam[1] + ppm * (du * np.cos(w) + dv * np.sin(w))
+    found = sample_scan.centred(np.stack([np.full(len(w), 900.0), y, omegas], axis=1), at, beam, ppm)
+    assert found["phiy"] == pytest.approx(1 - 220 / ppm)
+    if len(omegas) > 1:
+        assert (found["sampx"], found["sampy"]) == pytest.approx((0.2 + dv, -0.3 + du))
+    else:  # on the beam at this omega, the depth left as it was
+        moved = np.array([found["sampx"] - 0.2, found["sampy"] + 0.3])
+        assert moved @ (np.sin(w[0]), np.cos(w[0])) == pytest.approx((y[0] - 512) / ppm)
+        assert moved @ (np.cos(w[0]), -np.sin(w[0])) == pytest.approx(0)
 
 
 def test_at_zoom1_a_pin_without_loop_has_its_tip_as_the_target():

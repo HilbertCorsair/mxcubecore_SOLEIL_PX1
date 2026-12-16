@@ -1,5 +1,7 @@
 
 import logging
+from typing import NamedTuple
+
 import gevent
 import gevent.event
 import time
@@ -41,6 +43,15 @@ class MurkoUnavailable(RuntimeError):
     abort_queue = True
 
 
+class DarkView(RuntimeError):
+    """The camera sees no light: that tells nothing about the sample.
+
+    Every sample of the queue would be unmounted for it: stop the queue.
+    """
+
+    abort_queue = True
+
+
 def _norm_zoom(value):
     """'Zoom 2', 'zoom2', 'ZOOM_2' -> 'zoom2'."""
     return str(value).lower().replace(" ", "").replace("_", "")
@@ -55,6 +66,15 @@ from utils import (
     get_predictions,
 )
 """
+
+
+class Turn(NamedTuple):
+    """The frames of one turn of omega."""
+
+    frames: np.ndarray  # grey, shrunk
+    omegas: np.ndarray  # degrees
+    pixels_per_mm: float  # of the shrunk frames
+    at: dict  # {role: mm}, where the goniometer was
 
 
 class PX1MiniDiff(GenericDiffractometer):
@@ -107,7 +127,7 @@ class PX1MiniDiff(GenericDiffractometer):
         # What centres the sample in an automatic centring: "classical"
         # (loop_finder.py and sample_scan.py) or "murko"
         self.finder = self.get_property("centring_finder", "classical")
-        self.scan = None  # the last scan for crystals, see _scan
+        self.scan = None  # the last (Scan, Turn), see _scan
         self.update_zoom_calibration()
 
         GenericDiffractometer.init(self)
@@ -430,128 +450,250 @@ class PX1MiniDiff(GenericDiffractometer):
         if self.finder == "murko":
             return self.estimate_click_murko(frame, imgName=imgName, useInsideLoop=useInsideLoop)
         self.crystal_mask = None
-        if self.scan:
+        if self.scan and self.scan[0].box:
             return self._scan_grid(frame, imgName)
         finding = loop_finder.find([frame], self.pixels_per_mm_x)[0]
         if imgName:
             cv2.imwrite(imgName[:-4] + "_classical.jpg", loop_finder.draw(frame, finding))
-        if finding.box is None:  # no loop: a grid of the fallback size, on the beam
+        if finding.box is None:  # no loop: no grid
             height, width = frame.shape[:2]
             return 0, 0, self.beam_y / height, self.beam_x / width
         x1, y1, x2, y2 = finding.box
         return x2 - x1, y2 - y1, finding.click[1], finding.click[0]
 
-    def _still_click(self, apart=0.3, timeout=10, tolerance=0.01):
-        """(x, y, frame): the finder's click once it is the same on two
-        frames taken apart seconds apart: the sample does not move any more."""
-        deadline, last = time.time() + timeout, None
+    # ------------------------------------------------------------------
+    # The classical centring. What it looks for is one goniometer position,
+    # the one with the sample on the beam (sample_scan.centred): the tip's
+    # from a quarter turn (position), the loop's from a turn at zoom 1, the
+    # crystals' from a turn at zoom 2, each starting from the one before.
+    # ------------------------------------------------------------------
+
+    scan_shrink = 4  # the frames analysed are the camera's shrunk this many times
+    last_way = 1  # the way omega turned last: scans alternate, the first is -
+    placed = None  # where position() or a scan put the sample, {role: mm}
+    empty = None  # (pixels_per_mm, the view without the pin), see _watch
+
+    def _at(self):
+        return {role: self.motor_hwobj_dict[role].get_position() for role in ("phiy", "sampx", "sampy")}
+
+    def _is_placed(self):
+        """The goniometer is where the positioning or the last scan left it."""
+        at = self._at()
+        return bool(self.placed) and all(abs(at[role] - self.placed[role]) < 0.01 for role in at)
+
+    def _place(self, target, omega=None):
+        """Move to target, {role: mm}, and to omega, as one command. Raises
+        when an axis cannot go there or stops short of it."""
+        start, targets = self._at(), {}
+        for role, value in target.items():
+            motor = self.motor_hwobj_dict[role]
+            low, high = motor.get_limits() or (0, 0)
+            if low < high and not low <= value <= high:
+                raise RuntimeError("%s would go to %.3f, its limits are %.3f and %.3f" % (role, value, low, high))
+            targets[motor.motor_name] = value
+        if omega is not None:
+            targets["omega"] = nearest(omega, self.smargon.get_position("omega"))
+        self.smargon.move_motors(targets, wait=True)
+        self.wait_fresh_frame()
+        end = self._at()
+        log.info("[UC] moved by %s mm", {role: round(end[role] - start[role], 3) for role in target})
+        for role, value in target.items():
+            if abs(end[role] - value) > 0.02:
+                raise RuntimeError("%s stopped at %.3f instead of %.3f" % (role, end[role], value))
+
+    def _centred(self, sightings):
+        """The goniometer position with the point seen at sightings, [(x, y,
+        omega)] in camera pixels at this position, on the beam."""
+        return sample_scan.centred(sightings, self._at(), (self.beam_x, self.beam_y), self.pixels_per_mm_x)
+
+    def _shrunk(self, frame):
+        return cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY), None, fx=1 / self.scan_shrink, fy=1 / self.scan_shrink,
+            interpolation=cv2.INTER_AREA)
+
+    def _to_camera(self, pixel):
+        """A pixel of a shrunk frame, in camera pixels."""
+        return pixel * self.scan_shrink + (self.scan_shrink - 1) / 2
+
+    def _far_end(self, grey):
+        """The loop_finder.End of the pin on a shrunk frame, in camera pixels."""
+        ppm = self.pixels_per_mm_x
+        empty = self.empty[1] if self.empty and self.empty[0] == ppm else None
+        end = loop_finder.far_end(grey, ppm / self.scan_shrink, empty)
+        return end and end._replace(x=self._to_camera(end.x), y=self._to_camera(end.y))
+
+    def _look(self, apart=0.3, timeout=10, tolerance=0.01):
+        """The far end of the pin once it is the same on two frames taken
+        apart seconds apart: the sample does not move any more. None when
+        there is no pin in view. A dark view is not an empty one: its light is
+        set again, and DarkView raised when it stays dark."""
+        deadline, last, lit = time.time() + timeout, False, False
         while True:
-            frame = self.takePictureAnalysis()[0]
-            click = loop_finder.find([frame], self.pixels_per_mm_x)[0].click
-            if last and max(abs(click[0] - last[0]), abs(click[1] - last[1])) < tolerance:
-                return *click, frame
-            if time.time() > deadline:
-                log.warning("The sample still moves after %d s: %s, then %s", timeout, last, click)
-                return *click, frame
-            last = click
+            grey = self._shrunk(self.takePictureAnalysis()[0])
+            if loop_finder.unlit(grey):
+                if lit:
+                    raise DarkView("the camera view is dark, check the light")
+                log.warning("[UC] the view is dark: setting the light again")
+                self.light_arm._adjust_light_level()
+                self.wait_fresh_frame(frames=3)
+                lit = True
+                continue
+            end = self._far_end(grey)
+            near = tolerance * self.scan_shrink * grey.shape[1]
+            still = end is None and last is None or (
+                end and last and max(abs(end.x - last.x), abs(end.y - last.y)) < near)
+            if still or time.time() > deadline:
+                log.info("[UC] %s%s", "the pin ends at %s" % (end,) if end else "no pin in view",
+                         "" if still else ", still moving after %d s" % timeout)
+                return end
+            last = end
             gevent.sleep(apart)
             self.wait_fresh_frame()
 
-    def _position(self, phi, turns=3, turn=60, cuts=4):
-        """Bring the loop (or the pin's tip) to the beam, by translations.
+    def _watch(self, turn):
+        """[(End, omega)] of the pin on some 30 frames of a turn. What moves
+        is the pin: the turn gives the view without it (empty), kept for the
+        looks that follow."""
+        empty, ppm = loop_finder.empty_view(turn.frames), self.pixels_per_mm_x
+        if self.empty and self.empty[0] == ppm:
+            empty = np.maximum(empty, self.empty[1])
+        self.empty = (ppm, empty)
+        step = max(1, len(turn.frames) // 30)
+        ends = [(self._far_end(grey), omega) for grey, omega in zip(turn.frames[::step], turn.omegas[::step])]
+        return [(end, omega) for end, omega in ends if end]
 
-        Looks until the tip is in view, then moves the loop's click onto the
-        beam. When the camera sees nothing, the pin is most likely left of the
-        view: move the left margin onto the beam, then turn omega by turn
-        degrees, up to turns times. When the pin runs past the right edge,
-        move that edge's point onto the beam, up to cuts times. Raises when
-        that is not enough: the centring fails and the unattended collect
-        goes on to unmount the sample.
+    def _search(self, cycles=3):
+        """Bring a pin that is out of view into it, or raise.
+
+        Turns omega by 4 x 90°, watching all along: a pin as long as the view
+        crosses the axis, in the middle of the view, twice a turn. When
+        nothing shows the pin is too short: it is moved in by half a view, and
+        omega turned the other way.
+        """
+        user_log, phi = logging.getLogger("user_level_log"), self.motor_hwobj_dict["phi"]
+        user_log.warning("Nothing in view: turning omega to find the sample")
+        for cycle in range(cycles):
+            if cycle:
+                user_log.warning("Still nothing in view: moving the pin in")
+                self._place(self._centred([(0, self.beam_y, phi.get_position())]))
+                if self._look():
+                    return
+            way = -self.last_way
+            for _ in range(4):
+                seen = self._watch(self._turn(way * 90))
+                if len(seen) < 3:  # a glare, at most
+                    continue
+                end, omega = min(seen, key=lambda sighting: abs(sighting[0].y - self.beam_y))
+                log.info("[UC] search: seen on %d frames, best at omega %.0f: %s", len(seen), omega, end)
+                phi.sync_move(omega)
+                self.wait_fresh_frame()
+                if self._look():
+                    return
+        raise RuntimeError("no sample in view")
+
+    def _follow(self, moves=7, tolerance=0.05):
+        """Bring the tip to the beam at this omega, by translations. Where the
+        pin leaves the view, that point goes to the beam: half a view at most
+        each time, until the tip shows."""
+        for _ in range(moves):
+            end = self._look()
+            if end is None:
+                raise RuntimeError("the pin went out of view")
+            if not end.cut and self._off_beam(end) < tolerance:
+                return
+            self._place(self._centred([(end.x, end.y, self.get_omega_position())]))
+        raise RuntimeError("the tip is not on the beam after %d moves" % moves)
+
+    def _off_beam(self, end):
+        """mm from the beam, in the view."""
+        return math.hypot(end.x - self.beam_x, end.y - self.beam_y) / self.pixels_per_mm_x
+
+    def position(self, tolerance=0.1):
+        """Put the pin's tip on the beam and on the omega axis: it then stays
+        in view, and in focus, at every omega.
+
+        Finds the pin (_search, at zoom 1 only), brings its tip to the beam
+        (_follow), and turns omega by 90° to see how deep it is. Raises when
+        that fails: the unattended collect goes on to unmount the sample.
         """
         user_log = logging.getLogger("user_level_log")
-        empty = cut = 0
-        found = False
-        while not found:
-            x, y, frame = self._still_click()
-            height, width = frame.shape[:2]
-            if (x, y) == loop_finder.EMPTY_CLICK:
-                empty += 1
-                if empty > turns + 1:
-                    user_log.error("No sample in view, even after %d turns of %d°" % (turns, turn))
-                    raise RuntimeError("no sample in view")
-                if empty == 1:
-                    user_log.warning("Nothing in view: moving the pin in")
-                    self.move_to_beam(0, self.beam_y)
-                else:
-                    phi.sync_move(phi.get_position() + turn)
-            elif x == loop_finder.RIGHT_EDGE:
-                cut += 1
-                if cut > cuts:
-                    user_log.error("The pin still runs out of view on the right after %d moves" % cuts)
-                    raise RuntimeError("pin out of view on the right")
-                user_log.warning("The pin runs out of view on the right: moving it left")
-                self.move_to_beam(width - 1, y * height)
-            else:
-                found = True
-                self.move_to_beam(x * width, y * height)
-            self.wait_device_ready()
-            self.wait_fresh_frame()
+        self.placed = self.scan = self.empty = None
+        try:
+            with self.smargon.procedure("positioning"):
+                for _ in range(2):
+                    if self._look() is None:
+                        if not self._zoom_at(self._zoom_member("zoom1")):
+                            raise RuntimeError("no sample in view")
+                        self._search()
+                    self._follow()
+                    seen = self._watch(self._turn(-self.last_way * 90))
+                    tips = [(end.x, end.y, omega) for end, omega in seen if not end.cut]
+                    if tips:
+                        self._place(self._centred(tips))
+                    end = self._look()
+                    if end and not end.cut and self._off_beam(end) < tolerance:
+                        self.placed = self._at()
+                        user_log.info("Positioning: the tip of the pin is on the beam")
+                        return
+                raise RuntimeError("the tip does not stay on the beam when omega turns")
+        except Exception as error:
+            user_log.error("Positioning failed: %s" % error)
+            raise
 
-    def px1_center_scan(self, X, Y, phi_positions, phi, n_points, phi_incr):
+    def px1_center_scan(self):
         """Centre the sample from one turn of omega (sample_scan.py).
 
-        The loop is first brought to the beam (_position). At zoom 1 the turn
-        is forward and its target the loop; at the others it is backward, so
-        omega comes back, and its target the crystals, or else the loop. The
-        scan gives the clicks a perfect n-click centring would give, at angles
-        ending at the scan's: _px1_center computes and makes the move from
-        them as for the others.
+        At zoom 1 the target is the loop, or the pin's tip; at the others the
+        crystals, or else the loop, looked for where zoom 1 found it. The
+        sample is positioned first unless it was already (position).
 
-        When the scan fails at zoom 1, the loop is positioned again a quarter
-        turn further, which brings it close to the axis, and scanned once
-        more. At the others it stays where _position puts it, and the grid is
-        drawn on the loop in view (estimate_click).
+        When the turn fails at zoom 1, the sample is positioned again and
+        omega turned once more, the other way. At the others, the loop found
+        at zoom 1 is taken as it is; without one the centring fails.
         """
         user_log = logging.getLogger("user_level_log")
         crystals = not self._zoom_at(self._zoom_member("zoom1"))
-        turn = -360 if crystals else 360
-        self._position(phi)
+        if not self._is_placed():
+            self.position()
+        known = self.scan if crystals else None  # of the same sample: placed
+        if known and (known[0].kind != "loop" or known[0].box is None):
+            known = None
         try:
-            scan = self._scan(phi, turn, crystals)
+            scan = self._scan(crystals, known)
         except Exception as error:
             log.exception("The 360° scan failed")
             user_log.warning("Scan failed (%s): %s" % (
-                error, "taking the loop in view" if crystals else "positioning again"))
+                error, "positioning again" if not crystals else
+                "taking the loop seen at zoom 1" if known else "no loop from zoom 1 either"))
             if not crystals:
-                phi.sync_move(phi.get_position() + 90)
-            self._position(phi)
-            if crystals:  # it is on the beam: clicks there move nothing
-                X += [self.beam_position[0]] * n_points
-                Y += [self.beam_position[1]] * n_points
-                phi_positions += [phi.get_position() - i * phi_incr for i in range(n_points, 0, -1)]
-                return
-            scan = self._scan(phi, -turn, crystals)
-        user_log.info("Scan: centring on the %s" % scan.kind)
-        for x, y, omega in self._clicks(scan, n_points, phi_incr):
-            X.append(x)
-            Y.append(y)
-            phi_positions.append(omega)
+                self.position()
+                scan = self._scan(crystals)
+            elif known:
+                scan = known[0]
+                self._place(self.placed, scan.omega)
+                end = self._look()
+                # Its tip as far from the beam as at zoom 1
+                if end is None or abs((end.x - self.beam_x) / self.pixels_per_mm_x - scan.box[2]) > 0.1:
+                    raise RuntimeError("the loop is not on the beam any more") from error
+                self.scan = known
+            else:
+                raise
+        self.placed = self._at()
+        user_log.info("Scan: centred on the %s" % scan.kind)
 
-    scan_shrink = 4  # the scan's frames are the camera's shrunk this many times
+    def _turn(self, degrees, timeout=30):
+        """Turn omega by degrees, keeping every camera frame: a Turn.
 
-    def _scan(self, phi, turn, crystals, timeout=30):
-        """Turn omega once, keep every camera frame (shrunk, grey), analyse them.
-
-        turn: 360 or -360, the way to turn. Each frame's omega comes from a
-        straight line fitted to the omega read around each frame against
-        time: the reading lags and may come from a cache. Saves the turn as
-        scan_<time>.npz in pictures, for review. A scan for crystals is kept
-        for the grid (estimate_click) and the report (scan_picture).
+        Each frame's omega comes from a straight line fitted to the omega
+        read around each frame against time: the reading lags and may come
+        from a cache.
         """
-        cam, shrink = camera(), self.scan_shrink
-        start, way, full = phi.get_position(), np.sign(turn), abs(turn)
+        cam, phi = camera(), self.motor_hwobj_dict["phi"]
+        self.wait_device_ready()
+        start, way, full, at = phi.get_position(), np.sign(degrees), abs(degrees), self._at()
         frames, times, turned = [], [], []  # turned: degrees since the start
-        phi.sync_move(start + turn, wait=False)
+        self.last_way = way
+        phi.sync_move(start + degrees, wait=False)
         last, deadline, still = cam.get_image_id(), time.time() + timeout, time.time()
         try:
             # Until omega is there, or has stopped just short of it (a
@@ -565,8 +707,7 @@ class PX1MiniDiff(GenericDiffractometer):
                     gevent.sleep(0.002)
                     continue
                 last, before = cam.get_image_id(), phi.get_position()
-                grey = cv2.cvtColor(cam.get_rgbimage(), cv2.COLOR_RGB2GRAY)
-                frames.append(cv2.resize(grey, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA))
+                frames.append(self._shrunk(cam.get_rgbimage()))
                 times.append(time.time())
                 turned.append(way * ((before + phi.get_position()) / 2 - start))
                 if len(turned) < 2 or abs(turned[-1] - turned[-2]) > 0.01:
@@ -581,40 +722,55 @@ class PX1MiniDiff(GenericDiffractometer):
         # One frame per degree: the frames before omega starts and after it
         # stops would weigh their angle many times over
         keep = np.unique(np.round(turned), return_index=True)[1]
-        frames, omegas = np.array(frames)[keep], start + way * turned[keep]
+        turn = Turn(np.array(frames)[keep], start + way * turned[keep], self.pixels_per_mm_x / self.scan_shrink, at)
+        log.info("[UC] turn: %d frames from %.0f° to %.0f° in %.1f s",
+                 len(keep), turn.omegas[0], turn.omegas[-1], times[-1] - times[0])
+        return turn
+
+    def _scan(self, crystals, known=None):
+        """Turn omega once, the other way than the last time, find the sample
+        on the frames and put it on the beam; the loop face on at the end of a
+        scan for crystals. Returns the Scan, kept with its turn for what
+        follows: the next zoom, the grid (estimate_click) and the report
+        (scan_picture). Saves the turn as scan_<time>.npz in pictures, for
+        review.
+        """
+        turn = self._turn(-self.last_way * 360)
         # Compressing takes seconds: in a thread, the centring goes on
         gevent.get_hub().threadpool.spawn(
             np.savez_compressed, os.path.join(self.pictures, time.strftime("scan_%Y%m%d-%H%M%S.npz")),
-            frames=frames, omegas=omegas, pixels_per_mm=self.pixels_per_mm_x / shrink)
-        log.info("Scan: %d frames from %.0f° to %.0f° in %.1f s",
-                 len(frames), omegas[0], omegas[-1], times[-1] - times[0])
-        scan = sample_scan.analyse(frames, omegas, self.pixels_per_mm_x / shrink, crystals=crystals)
-        if crystals:
-            self.scan = (scan, frames, omegas)
-            return scan
-        return scan._replace(omega=start + turn)  # where omega is: no other move
+            frames=turn.frames, omegas=turn.omegas, pixels_per_mm=turn.pixels_per_mm)
+        ppm = turn.pixels_per_mm
+        loop = known and (self.beam_x / self.scan_shrink, -known[0].box[0] * ppm)  # it is on the beam
+        scan = sample_scan.analyse(turn.frames, turn.omegas, ppm, crystals=crystals, known=loop)
+        x, u, v = scan.target
+        log.info("[UC] scan: %s, axis %.1f px from the beam's row", scan.kind, self._to_camera(scan.axis) - self.beam_y)
+        target = {
+            "phiy": turn.at["phiy"] - (self._to_camera(x) - self.beam_x) / self.pixels_per_mm_x,
+            "sampx": turn.at["sampx"] - v / ppm,
+            "sampy": turn.at["sampy"] + u / ppm,
+        }
+        if known:
+            # The frames lag behind omega, the other way round at each turn:
+            # half the difference is the lag, in degrees of a turn
+            log.info("[UC] scan: loop face on at %.0f°, %.0f° at zoom 1", scan.omega % 180, known[0].omega % 180)
+        self._place(target, scan.omega if crystals else None)
+        self.scan = (scan, turn)
+        return scan
 
     def scan_picture(self, omega):
-        """The sample at omega, centred, as the last scan for crystals saw it
-        (grey, the camera's size); None without such a scan."""
+        """The sample at omega, centred, as the last scan saw it (grey, the
+        camera's size and zoom); None without such a scan."""
         if not self.scan:
             return None
-        scan, frames, omegas = self.scan
-        frame = frames[np.abs((omegas - omega + 180) % 360 - 180).argmin()]
+        scan, turn = self.scan
+        frame = turn.frames[np.abs((turn.omegas - omega + 180) % 360 - 180).argmin()]
         x, y = sample_scan.project(scan, omega)
-        s, (height, width) = self.scan_shrink, frame.shape
+        s, (height, width) = self.pixels_per_mm_x / turn.pixels_per_mm, frame.shape
         to_beam = np.float32([[s, 0, self.beam_x - s * x], [0, s, self.beam_y - s * y]])
-        picture = cv2.warpAffine(frame, to_beam, (s * width, s * height), borderMode=cv2.BORDER_REPLICATE)
+        picture = cv2.warpAffine(frame, to_beam, (self.scan_shrink * width, self.scan_shrink * height),
+                                 borderMode=cv2.BORDER_REPLICATE)
         return cv2.cvtColor(picture, cv2.COLOR_GRAY2BGR)
-
-    def _clicks(self, scan, n_points, phi_incr):
-        """(x, y, omega) of the scan's target, camera pixels, n angles phi_incr
-        apart: one more turn of phi_incr ends at the grid's angle."""
-        shrink = self.scan_shrink
-        for i in range(n_points, 0, -1):
-            omega = scan.omega - i * phi_incr
-            x, y = sample_scan.project(scan, omega)
-            yield x * shrink + (shrink - 1) / 2, y * shrink + (shrink - 1) / 2, omega
 
     def _scan_grid(self, frame, imgName):
         """(width, height, y, x) of the last scan's grid, in fractions of
@@ -900,12 +1056,16 @@ class PX1MiniDiff(GenericDiffractometer):
 
         try:
 
+            if automatic and self.finder != "murko":
+                self.px1_center_scan()
+                centred_pos = sample_centring.SAVED_INITIAL_POSITIONS.copy()
+                centred_pos.update({mot.motor: mot.get_position() for mot in (phi, sampx, sampy, phiy)})
+                return centred_pos
+
             # TAKE USER INPUT
-            self.scan = None
-            if automatic and self.finder == "murko":
+            self.scan = self.placed = None
+            if automatic:
                 self.px1_center_murko(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
-            elif automatic:
-                self.px1_center_scan(X, Y, phi_positions, phi, n_points, phi_incr)
             else:
                 self.px1_center_user_input(X, Y, phi_positions, phi, n_points, PHI_ANGLE_START, phi_incr)
 
@@ -954,7 +1114,7 @@ class PX1MiniDiff(GenericDiffractometer):
             sample_centring.abort_centring()
             # return None
 
-        except MurkoUnavailable:
+        except (MurkoUnavailable, DarkView):
             raise  # not a centring result: the caller stops the queue
 
         except:
@@ -1043,6 +1203,8 @@ class PX1MiniDiff(GenericDiffractometer):
         mount: the pin is on the goniometer either way.
         """
         log = logging.getLogger("HWR")
+        self.scan = self.placed = None  # they were the last sample's
+        self.last_way = 1
         try:
             log.info("[mount] supervisor -> CENTRING")
             self.prepare_centring()

@@ -200,6 +200,10 @@ class FakeXrayCentring:
         self.spots = spots
         self.calls = []
 
+    def run_positioning(self):
+        self.calls.append(("positioning",))
+        return True
+
     def run_optical_centring(self, zoom):
         self.calls.append(("optical", zoom))
         return True
@@ -234,7 +238,12 @@ def test_px1_adapter(beamline, group, spots):
     calls = []
     entries = _run(beamline, group, calls)
 
-    start = [("optical", "zoom1"), ("optical", "zoom2"), ("begin", "prefix")]
+    start = [
+        ("positioning",),
+        ("optical", "zoom1"),
+        ("optical", "zoom2"),
+        ("begin", "prefix"),
+    ]
 
     if spots:
         assert xray_centring.calls == [

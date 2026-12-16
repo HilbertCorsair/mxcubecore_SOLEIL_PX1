@@ -70,6 +70,33 @@ class Scan(NamedTuple):
     probabilities: np.ndarray | None  # P[class, voxel] over the hull, for review
 
 
+def centred(sightings, at, beam, pixels_per_mm, seen=0.08):
+    """The goniometer position that puts a point of the sample on the beam.
+
+    It does not depend on omega, the zoom, or where the goniometer is: every
+    sighting of the point, at any of them, tells something about it. A
+    sighting gives the place along the axis and one equation across it,
+
+        Δsampx sin ω + Δsampy cos ω = (y − beam_y) / pixels_per_mm,
+
+    solved by least squares. Sightings at one angle say nothing of the depth:
+    it is left as it is (lstsq drops the directions weaker than seen).
+
+    Args:
+        sightings: (x, y, omega) of the point, pixels and degrees.
+        at: {"phiy", "sampx", "sampy"}: the goniometer, mm, at the sightings.
+    """
+    x, y, omega = np.asarray(sightings, float).reshape(-1, 3).T
+    w = np.radians(omega)
+    across = np.stack([np.sin(w), np.cos(w)], axis=1)
+    dx, dy = np.linalg.lstsq(across, (y - beam[1]) / pixels_per_mm, rcond=seen)[0]
+    return {
+        "phiy": at["phiy"] - (float(np.median(x)) - beam[0]) / pixels_per_mm,
+        "sampx": at["sampx"] + float(dx),
+        "sampy": at["sampy"] + float(dy),
+    }
+
+
 def _row(axis, u, v, omega):
     """The row a point at (u, v) across the axis is seen on at omega."""
     return axis + u * np.cos(np.radians(omega)) - v * np.sin(np.radians(omega))
@@ -94,7 +121,7 @@ def _sigmoid(z):
     return 1 / (1 + np.exp(-z))
 
 
-def analyse(frames, omegas, pixels_per_mm, crystals=True, step=4, depth_of_field=0.05,
+def analyse(frames, omegas, pixels_per_mm, crystals=True, known=None, step=4, depth_of_field=0.05,
             rim=0.04, min_crystal=0.01, sure=0.8, likely=0.5, edge=5.0, steady=0.85):
     """Find the loop and the crystals in it on the frames of one turn.
 
@@ -104,8 +131,12 @@ def analyse(frames, omegas, pixels_per_mm, crystals=True, step=4, depth_of_field
         omegas: the omega of each frame, degrees.
         pixels_per_mm: the calibration of the frames (zoom and shrink).
         crystals: look for them. Otherwise (a low zoom) the target is the
-            loop, or the pin's tip when no loop can be told apart, at the
-            last frame's omega, and there is no grid.
+            loop, or the pin's tip, without a box, when no loop can be told
+            apart.
+        known: (x, a), the loop's centre column and half length found at a
+            lower zoom: it is looked for there and up to the tip, a smaller
+            one may show at this zoom; when the outline shows none, it is
+            taken as it was, from the tip.
         step: only every step-th frame is used: plenty of angles.
         depth_of_field: mm, the camera's at this zoom.
         rim: mm, the loop's wire and meniscus, with their blur and the
@@ -118,38 +149,56 @@ def analyse(frames, omegas, pixels_per_mm, crystals=True, step=4, depth_of_field
             fewer.
 
     Raises:
-        ValueError: the pin is not in view all along the turn, or no loop.
+        ValueError: the pin is not in view along the turn, or no loop.
     """
     end = omegas[-1]
     frames, omegas = np.asarray(frames)[::step], np.asarray(omegas, float)[::step]
+    masks = np.array([loop_finder.pin_mask(f, pixels_per_mm, noise=0.5) for f in frames], bool)
+    good = masks.any(axis=(1, 2)) & ~masks.all(axis=(1, 2))  # a few may be bad
+    if good.mean() < 0.8:
+        raise ValueError("the pin is not in view all along the turn")
+    frames, omegas, masks = frames[good], omegas[good], masks[good]
     n, h, w = frames.shape
     cos, sin = np.cos(np.radians(omegas)), np.sin(np.radians(omegas))
-    masks = np.array([loop_finder.pin_mask(f, pixels_per_mm, noise=0.5) for f in frames], bool)
 
     # 1. The axis and each column's offsets
     rows = np.arange(h)[:, None]
     tops, bottoms = np.where(masks, rows, h).min(axis=1), np.where(masks, rows, -1).max(axis=1)
-    full = np.flatnonzero((bottoms >= 0).all(axis=0))  # columns seen in every frame
+    # Columns seen whole, not cut by the top or the bottom of the view, in
+    # nearly every frame; the fit leaves the other frames out
+    whole = (bottoms >= 0) & (tops > 0) & (bottoms < h - 1)
+    full = np.flatnonzero(whole.mean(axis=0) >= 0.9)
     if full.size < 3:
         raise ValueError("the pin is not in view all along the turn")
     fit = np.stack([np.ones(n), cos, -sin], axis=1)
-    offsets = np.linalg.lstsq(fit, (tops + bottoms)[:, full] / 2, rcond=None)[0]
+    weights = whole[:, full].astype(float)
+    normal = np.einsum("ki,kj,kc->cij", fit, fit, weights)
+    offsets = np.linalg.solve(
+        normal, np.einsum("ki,kc->ci", fit, weights * (tops + bottoms)[:, full] / 2)[..., None])[..., 0].T
     axis = float(np.median(offsets[0]))
 
     # The loop: its column, the frame that sees it face on, its box there
-    findings = loop_finder.find(list(frames[:: max(1, n // 12)]), pixels_per_mm, shrink=1, noise=0.5)
+    margin = 0.15 * pixels_per_mm
+    around = known and (known[0] - margin, known[0] + max(margin, known[1]))
+    findings = loop_finder.find(list(frames[:: max(1, n // 12)]), pixels_per_mm, shrink=1, noise=0.5, columns=around)
     ellipses = [finding.ellipse for finding in findings if finding.ellipse]
-    if not ellipses and crystals:
+    if ellipses:
+        c = int(round(ellipses[0][0][0] * w))
+        a = int(round(np.median([axes[0] for _, axes in ellipses]) * w))
+    elif known:
+        a = int(round(known[1]))
+        c = full[-1] - a
+        if abs(c - known[0]) > margin:
+            raise ValueError("the loop is not where it was")
+    elif crystals:
         raise ValueError("no loop")
-    c = int(round(ellipses[0][0][0] * w)) if ellipses else full[-1]
-    if not crystals:
-        if full[-1] == w - 1 or c not in full or tops[:, c].min() == 0 or bottoms[:, c].max() == h - 1:
-            raise ValueError("the loop is not in view all along the turn")
-        return Scan("loop", (c, *offsets[1:, np.searchsorted(full, c)]), axis, end, None, None)
-    a = int(round(np.median([axes[0] for _, axes in ellipses]) * w))
-    if c not in full:
+    else:
+        c = full[-1]
+    if full[-1] == w - 1 or c not in full:
         raise ValueError("the loop is not in view all along the turn")
     u, v = offsets[1:, np.searchsorted(full, c)]
+    if not ellipses and not known:
+        return Scan("loop", (c, u, v), axis, end, None, None)
     height = np.pad(bottoms[:, c] - tops[:, c], 3, mode="wrap")  # a turn: round
     face = int(np.convolve(height, np.ones(7), "valid").argmax())
     turns = round((omegas[-1] - omegas[face]) / 180)  # the face-on angle nearest the end
@@ -161,6 +210,8 @@ def analyse(frames, omegas, pixels_per_mm, crystals=True, step=4, depth_of_field
     dy = -dy[::-1] if turns % 2 else dy
     loop = Scan("loop", (c, u, v), axis, grid_omega,
                 tuple(np.array([-a, dy[0], tip - c, dy[1]]) / pixels_per_mm), None)
+    if not crystals:
+        return loop
 
     # 2. The visual hull of the loop, around the axis
     x0, x1 = max(0, c - a), tip + 1

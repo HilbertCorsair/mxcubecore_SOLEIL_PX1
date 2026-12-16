@@ -258,6 +258,33 @@ class PX1XrayCentring(AbstractXrayCentring):
 
     optical_centring_timeout = 120  # s, one murko centring incl. the final move
 
+    def _prepare_optical(self, zoom, timeout):
+        """No centring running, the mount over, the sample lit at zoom."""
+        md = self.minidiff
+        if not md.wait_centring_done(timeout):
+            raise RuntimeError(
+                "PX1XrayCentring: previous centring still running after %s s, "
+                "not starting at %s" % (timeout, zoom)
+            )
+
+        # After a mount still running, if any, and once the goniometer has
+        # settled; the mount goes on when its CENTRING phase has failed
+        with md.smargon.procedure("%s start" % zoom):
+            if not md.px1env_ho.ready_for_centring():
+                md.prepare_centring()
+
+        if not md.move_zoom(zoom):
+            raise RuntimeError("PX1XrayCentring: zoom did not reach %s" % zoom)
+
+    def run_positioning(self):
+        """Bring the tip of the mounted pin to the beam, at zoom 1. Raises
+        when there is no sample or it cannot be brought there."""
+        self._prepare_optical("zoom1", self.optical_centring_timeout)
+        t0 = time.time()
+        self.minidiff.position()
+        log.info("[UC] positioning done in %.1f s", time.time() - t0)
+        return True
+
     def run_optical_centring(self, zoom, settle=None, timeout=None):
         """Set the zoom level and run ONE automatic (murko) centring, to the end.
 
@@ -275,20 +302,7 @@ class PX1XrayCentring(AbstractXrayCentring):
         md = self.minidiff
         timeout = timeout or self.optical_centring_timeout
 
-        if not md.wait_centring_done(timeout):
-            raise RuntimeError(
-                "PX1XrayCentring: previous centring still running after %s s, "
-                "not starting the %s centring" % (timeout, zoom)
-            )
-
-        # After a mount still running, if any, and once the goniometer has
-        # settled; the mount goes on when its CENTRING phase has failed
-        with md.smargon.procedure("%s centring start" % zoom):
-            if not md.px1env_ho.ready_for_centring():
-                md.prepare_centring()
-
-        if not md.move_zoom(zoom):
-            raise RuntimeError("PX1XrayCentring: zoom did not reach %s" % zoom)
+        self._prepare_optical(zoom, timeout)
 
         t0 = time.time()
         md.start_centring_method(md.CENTRING_METHOD_AUTO)

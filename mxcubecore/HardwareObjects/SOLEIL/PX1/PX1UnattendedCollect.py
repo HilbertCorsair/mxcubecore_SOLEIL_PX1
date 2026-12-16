@@ -41,6 +41,9 @@ class PX1UnattendedCollect(AbstractUnattendedCollect):
     def xray_centring(self):
         return self.get_object_by_role("xray_centring") or HWR.beamline.xray_centring
 
+    def positioning(self, context):
+        return self.xray_centring.run_positioning()
+
     def optical_centring(self, context, zoom):
         return self.xray_centring.run_optical_centring(f"zoom{zoom}")
 
