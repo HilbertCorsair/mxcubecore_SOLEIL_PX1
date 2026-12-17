@@ -281,7 +281,7 @@ def test_a_good_mount_takes_a_quarter_turn_and_two_scans(beamline):
     assert beamline.smargon.turns == [-90, 360]
     beamline.centre("zoom2")
     assert beamline.smargon.turns[:3] == [-90, 360, -360]
-    assert len(beamline.smargon.turns) == 4 and abs(beamline.smargon.turns[3]) <= 91
+    assert len(beamline.smargon.turns) == 4 and abs(beamline.smargon.turns[3]) <= 181
     assert abs((beamline.smargon.target - 330 + 90) % 180 - 90) <= 6  # the loop face on
 
 
@@ -318,6 +318,21 @@ def test_the_report_pictures_come_from_the_scan(beamline):
         live, box = beamline.get_rgbimage(), np.s_[350:650, 550:850]  # around the beam
         assert picture.shape == live.shape
         assert np.corrcoef(picture[box].ravel(), live[box].ravel())[0, 1] > 0.9
+
+
+@pytest.mark.parametrize("blur", [0, 4])
+def test_a_sample_out_of_focus_on_the_beam_is_told(beamline, caplog, blur):
+    caplog.set_level("INFO")
+    beamline.centre("zoom1"), beamline.centre("zoom2")
+    assert "[UC] sharpness: live" in caplog.text
+    assert "out of focus" not in caplog.text
+    picture, target = beamline.get_rgbimage(), dict(beamline.smargon.at)
+    if blur:
+        picture = cv2.GaussianBlur(picture, (0, 0), 4 * blur)
+    beamline.md.takePictureAnalysis = lambda: (picture, "")
+    beamline.md._check_focus()
+    assert ("out of focus" in caplog.text) == bool(blur)
+    assert beamline.smargon.at == target
 
 
 def test_nothing_is_sent_while_the_pin_still_moves(beamline):

@@ -778,7 +778,29 @@ class PX1MiniDiff(GenericDiffractometer):
             log.info("[UC] scan: loop face on at %.0f°, %.0f° at zoom 1", scan.omega % 180, known[0].omega % 180)
         self._place(target, scan.omega if crystals else None)
         self.scan = (scan, turn)
+        if crystals:
+            self._check_focus()
         return scan
+
+    def _check_focus(self, least=0.5):
+        """Tell when the sample is less sharp on the beam than the last scan
+        saw it at the same omega: the camera is then not focused on the omega
+        axis, and no omega makes it sharp. Moves nothing, raises nothing."""
+        try:
+            scan, turn = self.scan
+            x1, y1, x2, y2 = np.array(scan.box) * turn.pixels_per_mm
+            seen = turn.frames[np.abs((turn.omegas - scan.omega + 180) % 360 - 180).argmin()]
+            beam = [(at - (self.scan_shrink - 1) / 2) / self.scan_shrink for at in (self.beam_x, self.beam_y)]
+            live, then = (
+                sum(sample_scan.sharpness(frame, (x + (x1 + x2) / 2, y + (y1 + y2) / 2), (x2 - x1) / 2, (y2 - y1) / 2))
+                for frame, (x, y) in (
+                    (self._shrunk(self.takePictureAnalysis()[0]), beam), (seen, sample_scan.project(scan, scan.omega))))
+            log.info("[UC] sharpness: live %.1f, scan %.1f, omega %.0f", live, then, scan.omega)
+            if live < least * then:
+                logging.getLogger("user_level_log").warning(
+                    "The sample is out of focus on the beam: is the camera focused on the omega axis?")
+        except Exception:
+            log.exception("[UC] the sharpness could not be checked")
 
     def scan_picture(self, omega):
         """The sample at omega, centred, as the last scan saw it (grey, the

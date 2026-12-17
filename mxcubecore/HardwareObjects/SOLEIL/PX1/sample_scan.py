@@ -23,6 +23,8 @@ sample seen from every angle: one turn is a tomography of all columns at once.
    inside, outside the loop) gives the prior, edge energy and its consistency the likelihood.
 5. Decision: every sure crystal, all of them together as one; else the
    likeliest one as a hint, its grid holding the loop too; else the loop.
+   The grid is drawn with the loop face on, at the angle where it is sharp:
+   out of focus it looks taller, and the tallest view may be a blurred one.
 
 Sizes are in mm and converted with the zoom's calibration. Positions are in
 pixels of the frames given, which are the camera frames shrunk for speed.
@@ -65,7 +67,7 @@ class Scan(NamedTuple):
     kind: str  # "crystal" (one or several), "hint" (not sure) or "loop"
     target: tuple  # (x, u, v): the point to bring to the beam
     axis: float  # the goniometer axis' row
-    omega: float  # the angle to end at: the loop face on, to draw the grid
+    omega: float  # the angle to end at: the loop face on and sharp, to draw the grid
     box: tuple | None  # (x1, y1, x2, y2): the grid around the target at omega, mm
     probabilities: np.ndarray | None  # P[class, voxel] over the hull, for review
 
@@ -115,6 +117,53 @@ def _edges(frame, mask, size):
     background = energy[::4, ::4][~mask[::4, ::4]]
     # A background without noise (saturated, uniform) must not divide by zero
     return energy / max(float(np.median(background)) if background.size else 1, 1e-3)
+
+
+def sharpness(frame, centre, a, b):
+    """(inside, rim): how sharp the ellipse at centre (x, y), of half sizes a
+    and b, is: the mean squared Laplacian inside it, and around its outline."""
+    (x, y), (height, width) = centre, frame.shape
+    a, b = max(a, 3), max(b, 3)
+    rows = slice(max(0, int(y - 1.2 * b) - 3), min(height, int(y + 1.2 * b) + 4))
+    columns = slice(max(0, int(x - 1.2 * a) - 3), min(width, int(x + 1.2 * a) + 4))
+    blur = cv2.GaussianBlur(frame[rows, columns].astype(np.float32), (0, 0), 0.7)
+    energy = cv2.Laplacian(blur, cv2.CV_32F) ** 2
+    v, u = np.ogrid[rows, columns]
+    r = np.hypot((u - x) / a, (v - y) / b)
+    return energy[r < 0.7].mean(), energy[(r >= 0.7) & (r < 1.15)].mean()
+
+
+def _sharpest(frames, omegas, height, middle, c, a, tilt=15, sharp=0.9):
+    """The frame that sees the loop face on and sharp.
+
+    The loop is face on twice a turn, 180° apart, one side nearer the camera
+    than the other. Of the frames within tilt degrees of the tallest view of
+    either side, those nearly (sharp) as sharp as the sharpest are kept, and
+    the tallest of them is the one. The inside of the loop, where the crystal
+    is, counts twice; the rim tells for an empty loop.
+
+    Args:
+        height, middle: the loop's in each frame; no height, not to be used.
+        c, a: the loop's centre column and half length.
+    """
+    def near(omega, within):
+        return (np.abs((omegas - omega + 180) % 360 - 180) <= within) & (height > 0)
+
+    tallest = omegas[height.argmax()]
+    candidates = near(tallest, tilt)
+    other = near(tallest + 180, 2 * tilt)
+    if other.any():
+        candidates |= near(omegas[np.where(other, height, 0).argmax()], tilt)
+    chosen = np.flatnonzero(candidates)
+    if not chosen.size:
+        return int(height.argmax())
+    # The median of 5 frames in a row: a glare lasts less
+    around = (chosen[:, None] + np.arange(-2, 3)) % len(frames)
+    measured = {k: sharpness(frames[k], (c, middle[k]), a, height[k] / 2) for k in np.unique(around)}
+    score = np.median([[measured[k] for k in five] for five in around], axis=1)
+    score = (score / np.maximum(score.max(axis=0), 1e-9)) @ (2, 1)
+    chosen = chosen[score >= sharp * score.max()]
+    return int(chosen[height[chosen].argmax()])
 
 
 def _sigmoid(z):
@@ -199,17 +248,16 @@ def analyse(frames, omegas, pixels_per_mm, crystals=True, known=None, step=4, de
     u, v = offsets[1:, np.searchsorted(full, c)]
     if not ellipses and not known:
         return Scan("loop", (c, u, v), axis, end, None, None)
-    # Face on it is the tallest, on a frame that sees all of it uncut
+    # Face on and sharp, on a frame that sees all of it uncut
     uncut = whole[:, max(0, c - a) : c + a // 2].mean(axis=1)
     height = np.pad((bottoms[:, c] - tops[:, c]) * whole[:, c], 3, mode="wrap")  # a turn: round
-    face = int((np.convolve(height, np.ones(7), "valid") * (uncut == uncut.max())).argmax())
-    turns = round((omegas[-1] - omegas[face]) / 180)  # the face-on angle nearest the end
-    grid_omega = omegas[face] + 180 * turns
+    height = np.convolve(height, np.ones(7) / 7, "valid") * (uncut == uncut.max())
+    face = _sharpest(frames, omegas, height, (tops[:, c] + bottoms[:, c]) / 2, c, a)
+    grid_omega = omegas[face]
     tip = int(np.flatnonzero(masks[face].any(axis=0))[-1])
     # All the pin over the loop's columns: a crystal may stick out of the loop
     columns = slice(max(0, c - a), tip + 1)
     dy = np.array([tops[face, columns].min(), bottoms[face, columns].max()]) - _row(axis, u, v, omegas[face])
-    dy = -dy[::-1] if turns % 2 else dy
     loop = Scan("loop", (c, u, v), axis, grid_omega,
                 tuple(np.array([-a, dy[0], tip - c, dy[1]]) / pixels_per_mm), None)
     if not crystals:

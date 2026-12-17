@@ -44,12 +44,13 @@ def cloud(crystals=(CRYSTAL,)):
     return x, u, v, absorbance * 0.25  # 4 points per voxel
 
 
-def frames(points, omegas, glare=(100, 110)):
+def frames(points, omegas, glare=(100, 110), focus=0):
+    """focus: the depth of the camera's focal plane, 0 on the axis."""
     x, u, v, absorbance = points
     rng = np.random.default_rng(2)
     for omega in omegas:
         w = np.radians(omega)
-        y, depth = AXIS + u * np.cos(w) - v * np.sin(w), u * np.sin(w) + v * np.cos(w)
+        y, depth = AXIS + u * np.cos(w) - v * np.sin(w), u * np.sin(w) + v * np.cos(w) - focus
         image = np.zeros((HEIGHT, WIDTH))
         for near, far in ((0, 6), (6, 15), (15, 99)):  # sharp in focus only
             here = (np.abs(depth) >= near) & (np.abs(depth) < far)
@@ -83,6 +84,19 @@ def test_a_crystal_is_found_and_centred(one_crystal):
     assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)  # 10 µm
 
 
+@pytest.mark.parametrize("crystals", [(CRYSTAL,), ()])
+@pytest.mark.parametrize("angle, sharp", [(75, 330), (240, 150)])
+def test_the_grid_is_drawn_where_the_loop_is_sharp(monkeypatch, angle, sharp, crystals):
+    # The pin 20 px off the axis, the focal plane 10 px in front of it: face
+    # on, the loop is in focus on one side only, and taller on the other
+    offset = 20 * np.array([np.cos(np.radians(angle)), np.sin(np.radians(angle))])
+    monkeypatch.setitem(globals(), "OFFSET", offset)
+    images = list(frames(cloud(crystals), OMEGAS, focus=10))
+    scan = sample_scan.analyse(images, OMEGAS, PPM, crystals=False)
+    assert abs((scan.omega - sharp + 180) % 360 - 180) <= 15
+    assert size(scan)[1] <= 78  # a loop of 70; 80 and more on the blurred side
+
+
 def size(scan):
     """The grid's (width, height), pixels."""
     x1, y1, x2, y2 = np.array(scan.box) * PPM
@@ -96,8 +110,8 @@ def holds(scan, width, height, blur=8):
 
 def test_the_grid_is_drawn_on_the_crystal_with_the_loop_face_on(one_crystal):
     scan = sample_scan.analyse(one_crystal, OMEGAS, PPM)
-    # The loop's plane is seen face on at ω = −30° (mod 180), nearest the end
-    assert scan.omega == pytest.approx(330, abs=6)
+    # The loop's plane is seen face on at ω = −30° (mod 180)
+    assert abs((scan.omega - 330 + 90) % 180 - 90) <= 15
     assert holds(scan, 9, 9)
 
 
@@ -142,8 +156,7 @@ def test_a_turn_backward_finds_the_same(one_crystal):
     scan = sample_scan.analyse(one_crystal[::-1], OMEGAS[::-1], PPM)
     assert scan.kind == "crystal"
     assert np.array(scan.target) == pytest.approx(where(CRYSTAL), abs=0.01 * PPM)
-    assert abs(scan.omega - OMEGAS[0]) <= 91  # nearest the end, now 7°
-    assert abs((scan.omega - 330 + 90) % 180 - 90) <= 6  # face on
+    assert abs((scan.omega - 330 + 90) % 180 - 90) <= 15  # face on
 
 
 def test_an_unsure_crystal_has_the_loop_in_its_grid(one_crystal):
