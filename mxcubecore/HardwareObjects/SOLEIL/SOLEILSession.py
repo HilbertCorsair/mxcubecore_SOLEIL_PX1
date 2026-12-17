@@ -8,9 +8,7 @@ from mxcubecore import HardwareRepository as HWR
 #from HardwareRepository import HardwareRepository
 from mxcubecore.HardwareObjects.Session import Session
 from mxcubecore.model import queue_model_objects
-import sys
-sys.path.append("/nfs/ruche/share-dev/px1dev/Proposal_DB")
-from Proposal_db_client import ProposalDatabase , is_proposal_enabled
+from mxcubecore.scripts.proposal_db import ProposalDatabase
 
 log = logging.getLogger("HWR")
 
@@ -18,6 +16,7 @@ class SOLEILSession(Session):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ldap_ho = None
+        self.proposal_db = None
         self.ssh_name = None
         self.latest_projuser = ""
         self.username = None
@@ -26,6 +25,7 @@ class SOLEILSession(Session):
     def init(self):
         super().init()
         self.ldap_ho = self.get_object_by_role("ldapServer")
+        self.proposal_db = ProposalDatabase()
         archive_base_directory = self["file_info"].get_property(
             "archive_base_directory"
         )
@@ -43,7 +43,9 @@ class SOLEILSession(Session):
 
         Staff log in with a personal account: pass check_proposal=False.
         """
-        px1_check = is_proposal_enabled(login_id) if check_proposal else True
+        px1_check = (
+            self.proposal_db.is_proposal_enabled(login_id) if check_proposal else True
+        )
         ldap_access, _ = self.ldap_ho.login(login_id, password)
 
         return (px1_check, ldap_access)
