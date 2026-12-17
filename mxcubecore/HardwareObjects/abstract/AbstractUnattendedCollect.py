@@ -54,6 +54,13 @@ class AbstractUnattendedCollect(HardwareObject):
     def optical_centring(self, context: dict, zoom: int) -> bool:
         """Centre the loop optically at the given zoom step (1: low, 2: high)."""
 
+    def reconstruction(self, context: dict, zoom: int) -> bool:
+        """See the centred sample closer, for its 3D model.
+
+        Nothing to do where there is none. It must not fail the collect.
+        """
+        return True
+
     @abc.abstractmethod
     def grid_scan(self, context: dict) -> bool:
         """Draw the grid, scan it and set context["found_spots"]."""

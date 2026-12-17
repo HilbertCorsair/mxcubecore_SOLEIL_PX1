@@ -328,6 +328,24 @@ class PX1XrayCentring(AbstractXrayCentring):
         )
         return valid
 
+    def run_reconstruction(self, zoom):
+        """One more turn at zoom for the 3D model (PX1MiniDiff.reconstruct).
+
+        It only makes the centring better: whatever goes wrong, the sample is
+        where the zoom 2 centring put it, and the collect goes on.
+        """
+        model = self.minidiff.reconstruction
+        if model is None or zoom not in model.zooms or self.minidiff.finder == "murko":
+            return
+        t0 = time.time()
+        try:
+            self._prepare_optical("zoom%d" % zoom, self.optical_centring_timeout)
+            self.minidiff.reconstruct()
+            log.info("[UC] reconstruction at zoom %d done in %.1f s", zoom, time.time() - t0)
+        except Exception as error:
+            log.exception("[UC] reconstruction at zoom %d failed", zoom)
+            logging.getLogger("user_level_log").warning("Reconstruction at zoom %d failed (%s): going on" % (zoom, error))
+
     def begin_centring_session(self, prefix, grid=None):
         """Prepare the grid scan of ONE sample, before run_grid_scan().
 
@@ -359,6 +377,9 @@ class PX1XrayCentring(AbstractXrayCentring):
             # ---- build the grid shape from murko analysis (zoom2 centred) ----
             # The grid is drawn on this image: it must show the sample after the
             # centring's last rotation and XYZ move, not a frame from before.
+            if self.minidiff.reconstruction and self.minidiff.reconstruction.zooms:
+                # The grid may be bigger than the view of the last turn
+                self._prepare_optical("zoom2", self.optical_centring_timeout)
             self.smargon_hwo.wait_ready()
             self.minidiff.turn_face_on()
             self.minidiff.wait_fresh_frame()

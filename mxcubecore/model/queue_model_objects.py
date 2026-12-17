@@ -1255,6 +1255,9 @@ UNATTENDED_TASKS = (
     ("Positioning", "positioning", {}, ()),
     ("Centring (zoom 1)", "optical_centring", {"zoom": 1}, ("positioning",)),
     ("Centring (zoom 2)", "optical_centring", {"zoom": 2}, ("positioning",)),
+    ("Reconstruction (zoom 3)", "reconstruction", {"zoom": 3}, ("positioning", "optical_centring")),
+    ("Reconstruction (zoom 4)", "reconstruction", {"zoom": 4}, ("positioning", "optical_centring")),
+    ("Reconstruction (zoom 5)", "reconstruction", {"zoom": 5}, ("positioning", "optical_centring")),
     ("Grid scan", "grid_scan", {}, ("positioning", "optical_centring")),
     ("Line scan 1", "line_scan", {"index": 0}, ("found_spots",)),
     ("Line scan 2", "line_scan", {"index": 1}, ("found_spots",)),
@@ -1265,7 +1268,11 @@ UNATTENDED_TASKS = (
 
 #: The X-ray centring on a grid drawn by the user: the centring tasks of the
 #: unattended collect, run on that grid (see UnattendedCollect.seed).
-XRAY_CENTRING_TASKS = UNATTENDED_TASKS[3:7]
+XRAY_CENTRING_TASKS = tuple(
+    task
+    for task in UNATTENDED_TASKS
+    if task[1] in ("grid_scan", "line_scan", "finalize_centring")
+)
 
 
 class UnattendedCollect(TaskGroup):

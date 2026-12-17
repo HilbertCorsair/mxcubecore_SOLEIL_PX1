@@ -33,6 +33,7 @@ from mxcubecore.model import queue_model_objects as qmo
 from mxcubecore.queue_entry.base_queue_entry import QUEUE_ENTRY_STATUS
 
 METHODS = [task[1] for task in qmo.UNATTENDED_TASKS]
+GRID = METHODS.index("grid_scan")
 # The methods of the unattended_collect object, "collect" is a data collection
 HWOBJ_METHODS = [method for method in METHODS if method != "collect"]
 
@@ -161,9 +162,9 @@ def test_no_spots_skips_to_unmount(beamline, group):
     calls = []
     entries = _run(beamline, group, calls)
 
-    assert [name for name, _ in calls] == [*METHODS[:4], "unmount"]
-    assert [e.status for e in entries[3:8]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
-    assert entries[8].status == QUEUE_ENTRY_STATUS.SUCCESS
+    assert [name for name, _ in calls] == [*METHODS[: GRID + 1], "unmount"]
+    assert [e.status for e in entries[GRID : GRID + 5]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
+    assert entries[-1].status == QUEUE_ENTRY_STATUS.SUCCESS
 
 
 @pytest.mark.parametrize(
@@ -234,6 +235,9 @@ class FakeXrayCentring:
         self.calls.append(("optical", zoom))
         return True
 
+    def run_reconstruction(self, zoom):
+        self.calls.append(("model", zoom))
+
     def begin_centring_session(self, prefix, grid=None):
         self.calls.append(("begin", prefix) if grid is None else ("begin", prefix, grid))
 
@@ -268,6 +272,9 @@ def test_px1_adapter(beamline, group, spots):
         ("positioning",),
         ("optical", "zoom1"),
         ("optical", "zoom2"),
+        ("model", 3),
+        ("model", 4),
+        ("model", 5),
         ("begin", "prefix"),
     ]
 
@@ -285,7 +292,7 @@ def test_px1_adapter(beamline, group, spots):
     else:
         assert xray_centring.calls == [*start, ("grid",), ("end", True)]
         assert calls == []
-        assert [e.status for e in entries[3:8]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
+        assert [e.status for e in entries[GRID : GRID + 5]] == [QUEUE_ENTRY_STATUS.SKIPPED] * 5
 
 
 @pytest.mark.parametrize("spots", [True, False])
@@ -317,3 +324,21 @@ def test_px1_xray_centring(beamline, spots):
     else:
         assert xray_centring.calls == begin
         assert [e.status for e in entries] == [QUEUE_ENTRY_STATUS.SKIPPED] * 4
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TypeError])
+def test_a_failed_reconstruction_does_not_stop_anything(error):
+    from mxcubecore.HardwareObjects.SOLEIL.PX1 import PX1XrayCentring as module
+
+    def fails():
+        raise error("no model")
+
+    centring = module.PX1XrayCentring.__new__(module.PX1XrayCentring)
+    centring.minidiff = SimpleNamespace(
+        reconstruction=SimpleNamespace(zooms=[3]), finder="classical", reconstruct=fails
+    )
+    zooms = []
+    centring._prepare_optical = lambda zoom, timeout: zooms.append(zoom)
+    centring.run_reconstruction(3)
+    centring.run_reconstruction(4)  # not asked for: nothing moves
+    assert zooms == ["zoom3"]

@@ -4,6 +4,7 @@ The real PX1MiniDiff centring runs on a simulated goniometer and camera: the
 sample of test_sample_scan.py, moved by the goniometer's axes as on PX1.
 """
 
+import glob
 import importlib
 import math
 import os
@@ -447,3 +448,96 @@ def test_no_move_after_the_grid_turns_more_than_half_a_turn():
     assert max(abs(move) for move in moves[:-2] + moves[-1:]) <= 180
     assert sum(abs(move) for move in moves) == 120 * 3 + 40 + 360 + 40
     assert omega % 360 == -40 % 360
+
+
+class Model:
+    """The 3D model, as told: the crystal off the reference by each of offs."""
+
+    velocity, zooms = 360, [2]
+
+    def __init__(self, *offs, error=0.002):
+        self.offs, self.error, self.turns = list(offs), error, []
+
+    def start(self, name=""):
+        self.turns = []
+
+    def add(self, frames, omegas, pixels_per_mm, beam, at, zoom):
+        self.turns.append((frames.shape, pixels_per_mm, zoom))
+        reference = np.array([-at["phiy"], at["sampy"], -at["sampx"]])
+        off = self.offs.pop(0) if len(self.turns) > 2 and self.offs else (0, 0, 0)
+        told = off and {"crystal": {"centre": (reference + off).tolist(), "error": self.error}, "reference": reference.tolist()}
+        return types.SimpleNamespace(get=lambda timeout=None: told)
+
+
+@pytest.fixture
+def modelled(beamline):
+    """A sample centred at zoom 1 and 2, with a model; speeds are written down."""
+    beamline.speeds, smargon = [], beamline.smargon
+    smargon.at["velocity"] = 100.0
+    smargon.move = lambda name, value, wait=False: (beamline.speeds.append(value), smargon.at.update({name: value}))
+    beamline.md.reconstruction = Model()
+    beamline.md.position()
+    beamline.centre("zoom1")
+    beamline.centre("zoom2")
+    return beamline
+
+
+def test_the_model_gets_the_turns_of_the_centring(modelled):
+    (one, two) = modelled.md.reconstruction.turns
+    assert one[0][1:] == two[0][1:] == (HEIGHT // 2, WIDTH // 2)
+    assert (one[1:], two[1:]) == ((329.0, 1), (634.5, 2))
+    assert modelled.md.scan[1].half is None  # not kept twice
+
+
+def test_a_saved_turn_has_what_it_takes_to_be_replayed(modelled):
+    md = modelled.md
+    gevent.sleep(1.1)  # the files are named to the second
+    turn = md._turn(360)
+    md._to_model(turn)
+    gevent.get_hub().threadpool.join()
+    saved = np.load(max(glob.glob(os.path.join(md.pictures, "scan_*.npz"))))
+    assert (saved["frames"] == turn.half).all() and (saved["omegas"] == turn.omegas).all()
+    assert (saved["frames"].shape, float(saved["pixels_per_mm"]), int(saved["zoom"])) == md.reconstruction.turns[-1]
+    assert saved["beam"] == pytest.approx([(md.beam_x - 0.5) / 2, (md.beam_y - 0.5) / 2])
+    assert {axis: float(saved[axis]) for axis in ("phiy", "sampx", "sampy")} == pytest.approx(turn.at)
+
+
+def test_the_crystal_goes_to_the_axis_when_it_is_off_it(modelled):
+    md, at = modelled.md, dict(modelled.smargon.at)
+    md.reconstruction.offs = [(0.02, 0.015, -0.01)]
+    box, seen = np.array(md.scan[0].box), np.array(md.scan[0].target)
+    md.reconstruct()
+    moved = {axis: modelled.smargon.at[axis] - at[axis] for axis in ("xOffset", "yOffset", "zOffset")}
+    assert moved == pytest.approx({"xOffset": -0.02, "yOffset": 0.015, "zOffset": 0.01})
+    # The grid is still around the same things
+    assert md._is_placed()
+    x, u, v = (np.array(md.scan[0].target) - seen) / md.scan[1].pixels_per_mm
+    assert (x, u, v) == pytest.approx((0.02, 0.015, -0.01))
+    w = math.radians(md.scan[0].omega)
+    off = np.array([0.02, 0.015 * math.cos(w) + 0.01 * math.sin(w)])
+    assert np.array(md.scan[0].box) == pytest.approx(box - np.tile(off, 2))
+    assert modelled.speeds == [360, 100.0]
+
+
+@pytest.mark.parametrize("off, error", [((0.002, 0.003, 0), 0.002), ((0.01, 0.01, 0), 0.02), (None, 0.002)])
+def test_nothing_moves_for_less_than_is_known(modelled, off, error):
+    md, at = modelled.md, dict(modelled.smargon.at)
+    md.reconstruction.offs, md.reconstruction.error = [off], error
+    md.reconstruct()
+    assert modelled.smargon.at == at
+
+
+def test_a_wild_model_or_a_failed_turn_leaves_the_sample(modelled, monkeypatch):
+    md, at = modelled.md, dict(modelled.smargon.at)
+    md.reconstruction.offs = [(0.3, 0, 0)]
+    with pytest.raises(RuntimeError, match="from where the scan put it"):
+        md.reconstruct()
+
+    def stuck(*args):
+        raise RuntimeError("omega did not turn")
+
+    monkeypatch.setattr(md, "_turn", stuck)
+    with pytest.raises(RuntimeError, match="did not turn"):
+        md.reconstruct()
+    assert modelled.smargon.at == at and md._is_placed()
+    assert modelled.speeds == [360, 100.0] * 2  # always set back

@@ -1,0 +1,10 @@
+<object class="SOLEIL.PX1.PX1Reconstruction">
+  <!-- where the model is kept for the Virtual reconstruction tab -->
+  <redis_host>195.221.8.84</redis_host>
+  <!-- one slow turn of omega at each of these zooms, after the zoom 2
+       centring, e.g. 3 4 5. Empty: no more moves, the model has the two turns
+       of the centring -->
+  <zooms></zooms>
+  <!-- omega, degrees per second, for those turns -->
+  <velocity>20</velocity>
+</object>

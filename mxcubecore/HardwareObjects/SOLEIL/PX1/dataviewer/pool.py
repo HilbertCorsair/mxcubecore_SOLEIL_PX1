@@ -34,14 +34,14 @@ class WorkerError(Exception):
 
 
 class _Worker:
-    def __init__(self, python, decode_processes):
+    def __init__(self, python, decode_processes, script):
         env = dict(
             os.environ,
             HDF5_USE_FILE_LOCKING="FALSE",
             DATAVIEWER_DECODE_PROCESSES=str(decode_processes),
         )
         self.proc = subprocess.Popen(
-            [python, WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
+            [python, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
         )
 
     def call(self, name, args):
@@ -72,11 +72,12 @@ class _Worker:
 
 
 class WorkerPool:
-    def __init__(self, size=2, python=None, timeout=60, decode_processes=0):
+    def __init__(self, size=2, python=None, timeout=60, decode_processes=0, script=WORKER):
         self.size = max(1, int(size))
         self.decode_processes = int(decode_processes)  # per worker, for sums
         self.python = python or sys.executable
         self.timeout = timeout
+        self.script = script  # its protocol is worker.py's, see worker.serve
         self._workers = [None] * self.size
         self._locks = [Semaphore() for _ in range(self.size)]
 
@@ -89,7 +90,7 @@ class WorkerPool:
         slot = self._slot(args)
         with self._locks[slot]:
             if self._workers[slot] is None:
-                self._workers[slot] = _Worker(self.python, self.decode_processes)
+                self._workers[slot] = _Worker(self.python, self.decode_processes, self.script)
             worker = self._workers[slot]
             try:
                 with gevent.Timeout(self.timeout):

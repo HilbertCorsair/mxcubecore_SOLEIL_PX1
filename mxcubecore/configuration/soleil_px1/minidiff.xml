@@ -26,6 +26,9 @@
   <object role="camera" hwrid="/ge1350c"></object>
   <object role="samplechanger" hwrid="/cryotong"></object>
 
+  <!-- the 3D model of the sample; without it the centring is the same -->
+  <object role="reconstruction" hwrid="/px1-reconstruction"></object>
+
   <object role="px1configuration" hwrid="/px1configuration"></object>
   <object role="px1environment" hwrid="/px1environment"></object>
 

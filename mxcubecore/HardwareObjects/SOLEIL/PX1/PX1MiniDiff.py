@@ -75,6 +75,7 @@ class Turn(NamedTuple):
     omegas: np.ndarray  # degrees
     pixels_per_mm: float  # of the shrunk frames
     at: dict  # {role: mm}, where the goniometer was
+    half: np.ndarray  # grey, half the camera's size: for the 3D model
 
 
 class PX1MiniDiff(GenericDiffractometer):
@@ -128,6 +129,7 @@ class PX1MiniDiff(GenericDiffractometer):
         # (loop_finder.py and sample_scan.py) or "murko"
         self.finder = self.get_property("centring_finder", "classical")
         self.scan = None  # the last (Scan, Turn), see _scan
+        self.reconstruction = self.get_object_by_role("reconstruction")
         self.update_zoom_calibration()
 
         GenericDiffractometer.init(self)
@@ -472,6 +474,7 @@ class PX1MiniDiff(GenericDiffractometer):
     last_way = 1  # the way omega turned last: scans alternate, the first is -
     placed = None  # where position() or a scan put the sample, {role: mm}
     empty = None  # (pixels_per_mm, the view without the pin), see _watch
+    reconstruction = None  # the 3D model (PX1Reconstruction), when configured
 
     def _at(self):
         return {role: self.motor_hwobj_dict[role].get_position() for role in ("phiy", "sampx", "sampy")}
@@ -515,10 +518,11 @@ class PX1MiniDiff(GenericDiffractometer):
         omega)] in camera pixels at this position, on the beam."""
         return sample_scan.centred(sightings, self._at(), (self.beam_x, self.beam_y), self.pixels_per_mm_x)
 
-    def _shrunk(self, frame):
-        return cv2.resize(
-            cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY), None, fx=1 / self.scan_shrink, fy=1 / self.scan_shrink,
-            interpolation=cv2.INTER_AREA)
+    def _shrunk(self, frame, shrink=None):
+        """A frame grey, and shrunk scan_shrink times."""
+        grey = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        scale = 1 / (shrink or self.scan_shrink)
+        return cv2.resize(grey, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
 
     def _to_camera(self, pixel):
         """A pixel of a shrunk frame, in camera pixels."""
@@ -650,6 +654,8 @@ class PX1MiniDiff(GenericDiffractometer):
                     end = self._look()
                     if end and not end.cut and self._off_beam(end) < tolerance:
                         self.placed = self._at()
+                        if self.reconstruction:
+                            self.reconstruction.start()
                         user_log.info("Positioning: the tip of the pin is on the beam")
                         return
                 raise RuntimeError("the tip does not stay on the beam when omega turns")
@@ -699,13 +705,14 @@ class PX1MiniDiff(GenericDiffractometer):
         self.placed = self._at()
         user_log.info("Scan: centred on the %s" % scan.kind)
 
-    def _turn(self, degrees, timeout=30):
+    def _turn(self, degrees, velocity=None):
         """Turn omega by degrees, keeping every camera frame: a Turn.
 
         Each frame's omega comes from a straight line fitted to the omega
         read around each frame against time: the reading lags and may come
-        from a cache.
+        from a cache. At velocity, degrees/s, or as fast as the goniometer is.
         """
+        timeout = 30 + abs(degrees) / (velocity or 360)
         cam, phi = camera(), self.motor_hwobj_dict["phi"]
         self.wait_device_ready()
         start, way, full, at = phi.get_position(), np.sign(degrees), abs(degrees), self._at()
@@ -725,7 +732,7 @@ class PX1MiniDiff(GenericDiffractometer):
                     gevent.sleep(0.002)
                     continue
                 last, before = cam.get_image_id(), phi.get_position()
-                frames.append(self._shrunk(cam.get_rgbimage()))
+                frames.append(self._shrunk(cam.get_rgbimage(), shrink=2))
                 times.append(time.time())
                 turned.append(way * ((before + phi.get_position()) / 2 - start))
                 if len(turned) < 2 or abs(turned[-1] - turned[-2]) > 0.01:
@@ -744,7 +751,9 @@ class PX1MiniDiff(GenericDiffractometer):
         # One frame per degree: the frames before omega starts and after it
         # stops would weigh their angle many times over
         keep = np.unique(np.round(turned), return_index=True)[1]
-        turn = Turn(np.array(frames)[keep], start + way * turned[keep], self.pixels_per_mm_x / self.scan_shrink, at)
+        half = np.array([frames[k] for k in keep])
+        small = np.array([self._shrunk(frame, self.scan_shrink / 2) for frame in half])
+        turn = Turn(small, start + way * turned[keep], self.pixels_per_mm_x / self.scan_shrink, at, half)
         log.info("[UC] turn: %d frames from %.0f° to %.0f° in %.1f s",
                  len(keep), turn.omegas[0], turn.omegas[-1], times[-1] - times[0])
         return turn
@@ -754,14 +763,11 @@ class PX1MiniDiff(GenericDiffractometer):
         on the frames and put it on the beam; the loop face on at the end of a
         scan for crystals. Returns the Scan, kept with its turn for what
         follows: the next zoom, the grid (estimate_click) and the report
-        (scan_picture). Saves the turn as scan_<time>.npz in pictures, for
-        review.
+        (scan_picture).
         """
         turn = self._turn(-self.last_way * 360)
-        # Compressing takes seconds: in a thread, the centring goes on
-        gevent.get_hub().threadpool.spawn(
-            np.savez_compressed, os.path.join(self.pictures, time.strftime("scan_%Y%m%d-%H%M%S.npz")),
-            frames=turn.frames, omegas=turn.omegas, pixels_per_mm=turn.pixels_per_mm)
+        self._to_model(turn)
+        turn = turn._replace(half=None)  # not kept twice
         ppm = turn.pixels_per_mm
         loop = known and (self.beam_x / self.scan_shrink, -known[0].box[0] * ppm)  # it is on the beam
         scan = sample_scan.analyse(turn.frames, turn.omegas, ppm, crystals=crystals, known=loop)
@@ -779,6 +785,68 @@ class PX1MiniDiff(GenericDiffractometer):
         self._place(target, scan.omega if crystals else None)
         self.scan = (scan, turn)
         return scan
+
+    def _to_model(self, turn):
+        """Give a turn to the 3D model, which is computed meanwhile. Returns
+        a greenlet with what it tells, None without a model. Saves the turn as
+        scan_<time>.npz in pictures, for review and to be replayed (see
+        reconstruction.py)."""
+        zoom = next((i for i in range(1, 11) if self._zoom_at(self._zoom_member("zoom%d" % i))), 0)
+        ppm, beam = self.pixels_per_mm_x / 2, ((self.beam_x - 0.5) / 2, (self.beam_y - 0.5) / 2)
+        # Compressing takes seconds: in a thread, the centring goes on
+        gevent.get_hub().threadpool.spawn(
+            np.savez_compressed, os.path.join(self.pictures, time.strftime("scan_%Y%m%d-%H%M%S.npz")),
+            frames=turn.half, omegas=turn.omegas, pixels_per_mm=ppm, beam=beam, zoom=zoom, **turn.at)
+        return self.reconstruction and self.reconstruction.add(turn.half, turn.omegas, ppm, beam, turn.at, zoom)
+
+    def reconstruct(self, least=0.005, timeout=90):
+        """Turn omega once more, slowly, for the 3D model at this zoom, then
+        put the crystal it finds on the beam: on the omega axis, it turns on
+        itself. Not for less than least, mm, nor than the model is unsure by.
+
+        Raises when there is nothing to go by: the sample stays where the
+        scans put it.
+        """
+        if self.reconstruction is None:
+            raise RuntimeError("no reconstruction object configured")
+        self.update_zoom_calibration()
+        if not self.scan or not self._is_placed():
+            raise RuntimeError("the sample is not where the scan put it")
+        velocity = self.reconstruction.velocity
+        with self.smargon.procedure("reconstruction"):
+            usual = self.smargon.get_position("velocity")
+            self.smargon.move("velocity", velocity, wait=True)
+            try:
+                turn = self._turn(-self.last_way * 360, velocity)
+            finally:
+                self.smargon.move("velocity", usual, wait=True)
+            told = self._to_model(turn).get(timeout=timeout)
+            if not told or not told["crystal"]:
+                log.info("[3D] no crystal to centre on")
+                return
+            off = np.subtract(told["crystal"]["centre"], told["reference"])
+            distance, error = float(np.linalg.norm(off)), told["crystal"]["error"]
+            log.info("[3D] the crystal is %.1f um from the beam, known within %.1f um", 1000 * distance, 1000 * error)
+            if distance <= max(least, 2 * error):
+                return
+            if distance > 0.1:  # the scan at zoom 2 centred it
+                raise RuntimeError("the model has the crystal %.2f mm from where the scan put it" % distance)
+            x, u, v = off
+            try:
+                self._place({"phiy": turn.at["phiy"] - x, "sampx": turn.at["sampx"] - v, "sampy": turn.at["sampy"] + u})
+            except Exception:
+                self._place(self.placed)  # where the grid is right
+                raise
+            self._moved_by(x, u, v)
+
+    def _moved_by(self, x, u, v):
+        """The last scan's target and box, around the new point on the beam."""
+        scan, turn = self.scan
+        target = np.add(scan.target, np.multiply((x, u, v), turn.pixels_per_mm))
+        y = u * math.cos(math.radians(scan.omega)) - v * math.sin(math.radians(scan.omega))
+        box = scan.box and tuple(np.subtract(scan.box, (x, y, x, y)))
+        self.scan = (scan._replace(target=tuple(target), box=box), turn)
+        self.placed = self._at()
 
     def scan_picture(self, omega):
         """The sample at omega, centred, as the last scan saw it (grey, the

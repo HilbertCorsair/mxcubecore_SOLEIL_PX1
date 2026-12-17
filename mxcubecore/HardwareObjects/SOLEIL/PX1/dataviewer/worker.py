@@ -96,7 +96,8 @@ def _read_exact(stream, n):
     return buf
 
 
-def main():
+def serve(functions):
+    """Answer the requests on stdin with functions, {name: function}."""
     # keep the real stdout for replies; send everything else printed to stderr
     replies = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
@@ -107,7 +108,7 @@ def main():
             return  # server closed the pipe
         name, args = pickle.loads(_read_exact(requests, struct.unpack(">I", header)[0]))
         try:
-            reply = (True, FUNCTIONS[name](*args))
+            reply = (True, functions[name](*args))
         except Exception as ex:  # noqa: BLE001  reported back to the caller
             reply = (False, f"{type(ex).__name__}: {ex}")
         payload = pickle.dumps(reply, protocol=pickle.HIGHEST_PROTOCOL)
@@ -115,4 +116,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    serve(FUNCTIONS)

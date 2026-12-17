@@ -47,6 +47,10 @@ class PX1UnattendedCollect(AbstractUnattendedCollect):
     def optical_centring(self, context, zoom):
         return self.xray_centring.run_optical_centring(f"zoom{zoom}")
 
+    def reconstruction(self, context, zoom):
+        self.xray_centring.run_reconstruction(zoom)
+        return True
+
     def grid_scan(self, context):
         # An X-ray centring scans the grid the user drew, an unattended
         # collect the grid it builds
